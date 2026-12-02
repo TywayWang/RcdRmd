@@ -157,11 +157,25 @@
 
         <div class="settings-card">
           <div class="card-title">本地数据存储文件</div>
-          <div class="file-path-box">
-            <code>sync-server/rcdrmd-dataset.json</code> (位于插件目录下)
+          <div class="sync-info-row">
+            <span class="info-label">自动更新周期:</span>
+            <span>每 2 小时自动更新（含视频标题与UP主）</span>
           </div>
-          <div class="helper-text">
-            * 提示：运行 <code>sync-server\start-server.bat</code> 即可在后台开启极轻量同步服务。即使未开启，扩展也会在当前浏览器中完整独立工作。
+          <div class="sync-info-row">
+            <span class="info-label">上次本地保存:</span>
+            <span id="lastLocalSaveTimeText">尚未保存</span>
+          </div>
+          <div class="file-path-box">
+            <div>自动本地文件: <code id="localFilePathText">Downloads/RcdRmd/rcdrmd-dataset.json</code></div>
+            <div style="margin-top:4px;">同步中心文件: <code>sync-server/rcdrmd-dataset.json</code> (需开启同步服务)</div>
+          </div>
+          <div class="card-actions">
+            <button class="btn btn-primary btn-sm" id="saveLocalFileBtn">立即保存本地文件</button>
+            <button class="btn btn-outline btn-sm" id="importLocalFileBtn">从本地文件恢复标题</button>
+            <input type="file" id="importLocalFileInput" accept=".json,application/json" class="hidden" />
+          </div>
+          <div class="helper-text" id="localFileActionStatus">
+            * 提示：扩展每 2 小时自动将所有已打开B站视频的标题和UP主保存至本地文件，并在视频失效时自动对照恢复；也可运行 <code>sync-server\start-server.bat</code> 进行跨浏览器同步。
           </div>
         </div>
       </section>

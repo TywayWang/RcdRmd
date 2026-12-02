@@ -527,6 +527,7 @@ console.log('=== Running Adjacent Dataset Cross-Check Test Suite ===');
   vm.createContext(sandbox);
   vm.runInContext(bgCode, sandbox);
 
+  storageData.lastLocalFileSaveTime = new Date().toISOString();
   await sandbox.checkAllTabsHealth('startup');
   assert.strictEqual(storageData.deletedVideos.length, 1, 'Should record deleted video even when tabId changed after restart');
   assert.strictEqual(storageData.deletedVideos[0].bvid, 'BV1restart01');
@@ -534,7 +535,7 @@ console.log('=== Running Adjacent Dataset Cross-Check Test Suite ===');
   assert.strictEqual(storageData.deletedVideos[0].channel, '算法讲师UP');
   console.log('✅ Test 10 Passed: background.js checkAllTabsHealth() captures deleted video with new tabId and resolves title from previous dataset.');
 
-  console.log('\n[Test 11] Executing background.js syncWithServer() to verify server-repaired title/channel updates existing localDeleted entry');
+  console.log('\n[Test 11] Executing background.js syncWithServer() to verify server-repaired title/channel & allTrackedHistory updates existing localDeleted entry');
   storageData.deletedVideos = [
     {
       id: 'BV1restart01',
@@ -549,83 +550,455 @@ console.log('=== Running Adjacent Dataset Cross-Check Test Suite ===');
   assert.strictEqual(storageData.deletedVideos[0].channel, '服务器恢复的UP主');
   console.log('✅ Test 11 Passed: background.js syncWithServer() propagates server-repaired title and channel to existing localDeleted entry.');
 
-  console.log('\n[Test 12] Executing popup.js loadState() to verify chrome.history.search fallback is reached when trackedTabs is a truthy object');
-  let domLoadedCallback = null;
-  let savedStorage = null;
-  const makeStubEl = () => ({
-    textContent: '',
-    innerHTML: '',
-    value: '',
-    title: '',
-    src: '',
-    className: '',
-    disabled: false,
-    dataset: {},
-    classList: { add: () => {}, remove: () => {} },
-    addEventListener: () => {},
-    appendChild: () => {}
-  });
-  const popupSandbox = {
-    console,
-    URL,
-    Date,
-    Object,
-    Array,
-    Promise,
-    parseInt,
-    encodeURIComponent,
-     encodeURI,
-    setTimeout,
-    document: {
-      addEventListener: (ev, cb) => { if (ev === 'DOMContentLoaded') domLoadedCallback = cb; },
-      getElementById: () => makeStubEl(),
-      querySelectorAll: () => [],
-      createElement: () => makeStubEl()
-    },
-    chrome: {
-      windows: {
-        getCurrent: async () => ({ id: 1, tabs: [] }),
-        getAll: async () => ([{ id: 1, tabs: [] }])
+  console.log('\n[Test 12] Executing popup.js loadState() to verify localDatasetHistory and chrome.history.search fallback are reached when trackedTabs is truthy');
+  {
+    let domLoadedCallback = null;
+    let savedStorage = null;
+    const makeStubEl = () => ({
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      title: '',
+      src: '',
+      className: '',
+      disabled: false,
+      dataset: {},
+      classList: { add: () => {}, remove: () => {} },
+      addEventListener: () => {},
+      appendChild: () => {}
+    });
+    const popupSandbox = {
+      console,
+      URL,
+      Date,
+      Object,
+      Array,
+      Promise,
+      parseInt,
+      encodeURIComponent,
+      encodeURI,
+      setTimeout,
+      document: {
+        addEventListener: (ev, cb) => { if (ev === 'DOMContentLoaded') domLoadedCallback = cb; },
+        getElementById: () => makeStubEl(),
+        querySelectorAll: () => [],
+        createElement: () => makeStubEl()
       },
-      runtime: {
-        sendMessage: async () => ({
-          trackedTabs: { 500: { tabId: 500, bvid: 'BV1popupHist01', title: '视频已失效' } },
-          videoHistory: {},
-          deletedVideos: [
+      chrome: {
+        windows: {
+          getCurrent: async () => ({ id: 1, tabs: [] }),
+          getAll: async () => ([{ id: 1, tabs: [] }])
+        },
+        runtime: {
+          sendMessage: async () => ({
+            trackedTabs: { 500: { tabId: 500, bvid: 'BV1popupHist01', title: '视频已失效' } },
+            videoHistory: {},
+            localDatasetHistory: {
+              'BV1popupLocal02': {
+                bvid: 'BV1popupLocal02',
+                title: '弹窗从本地文件历史恢复的示例视频',
+                channel: '示例教学UP主'
+              }
+            },
+            deletedVideos: [
+              {
+                id: 'BV1popupHist01',
+                bvid: 'BV1popupHist01',
+                title: '（原视频标题未获取）',
+                channel: '未知UP主',
+                acknowledged: false
+              },
+              {
+                id: 'BV1popupLocal02',
+                bvid: 'BV1popupLocal02',
+                title: '（原视频标题未获取）',
+                channel: '未知UP主',
+                acknowledged: false
+              }
+            ]
+          })
+        },
+        history: {
+          search: async ({ text }) => text === 'BV1popupHist01' ? [
             {
-              id: 'BV1popupHist01',
-              bvid: 'BV1popupHist01',
-              title: '（原视频标题未获取）',
-              channel: '未知UP主',
-              acknowledged: false
+              url: `https://www.bilibili.com/video/${text}`,
+              title: '从浏览器历史恢复的弹窗测试课程_哔哩哔哩_bilibili'
             }
-          ]
-        })
-      },
-      history: {
-        search: async ({ text }) => [
-          {
-            url: `https://www.bilibili.com/video/${text}`,
-            title: '从浏览器历史恢复的弹窗测试课程_哔哩哔哩_bilibili'
+          ] : []
+        },
+        storage: {
+          local: {
+            set: async (obj) => { savedStorage = obj; }
           }
-        ]
-      },
-      storage: {
-        local: {
-          set: async (obj) => { savedStorage = obj; }
         }
       }
-    }
-  };
-  const popupCode = fs.readFileSync(path.join(__dirname, '..', 'popup', 'popup.js'), 'utf-8');
-  vm.createContext(popupSandbox);
-  vm.runInContext(popupCode, popupSandbox);
-  await domLoadedCallback();
-  assert.ok(savedStorage && Array.isArray(savedStorage.deletedVideos), 'popup.js should persist repaired deletedVideos');
-  assert.strictEqual(savedStorage.deletedVideos[0].title, '从浏览器历史恢复的弹窗测试课程');
-  console.log('✅ Test 12 Passed: popup.js loadState() reaches chrome.history.search and repairs title even when trackedTabs is truthy.');
+    };
+    const popupCode = fs.readFileSync(path.join(__dirname, '..', 'popup', 'popup.js'), 'utf-8');
+    vm.createContext(popupSandbox);
+    vm.runInContext(popupCode, popupSandbox);
+    await domLoadedCallback();
+    assert.ok(savedStorage && Array.isArray(savedStorage.deletedVideos), 'popup.js should persist repaired deletedVideos');
+    assert.strictEqual(savedStorage.deletedVideos[0].title, '从浏览器历史恢复的弹窗测试课程');
+    assert.strictEqual(savedStorage.deletedVideos[1].title, '弹窗从本地文件历史恢复的示例视频');
+    assert.strictEqual(savedStorage.deletedVideos[1].channel, '示例教学UP主');
+    console.log('✅ Test 12 Passed: popup.js loadState() repairs records from both localDatasetHistory and chrome.history.');
+  }
 
-  console.log('\n🎉 ALL 12 CROSS-CHECK & VM INTEGRATION TESTS PASSED SUCCESSFULLY! 🎉');
+  function createFullBgHarness(initialStorage = {}, initialWindows = [], opfsFiles = {}) {
+    const storageData = {
+      lastSyncDataset: {},
+      trackedTabs: {},
+      videoHistory: {},
+      localDatasetHistory: {},
+      deletedVideos: [],
+      windowNames: {},
+      crossBrowserTabs: [],
+      ...initialStorage
+    };
+    let currentWindows = initialWindows;
+    const createdAlarms = [];
+    const downloadCalls = [];
+    const listeners = { onAlarm: [], onRemoved: [], onAttached: [], onMessage: [] };
+
+    const opfsStorage = {
+      getDirectory: async () => ({
+        getFileHandle: async (name, opts) => {
+          if (!opfsFiles[name] && !(opts && opts.create)) {
+            throw new Error('File not found');
+          }
+          if (!opfsFiles[name] && opts && opts.create) {
+            opfsFiles[name] = '';
+          }
+          return {
+            getFile: async () => ({ text: async () => opfsFiles[name] || '' }),
+            createWritable: async () => {
+              let buffer = '';
+              return {
+                write: async (chunk) => { buffer += String(chunk); },
+                close: async () => { opfsFiles[name] = buffer; }
+              };
+            }
+          };
+        }
+      })
+    };
+
+    const sandbox = {
+      console,
+      URL,
+      Date,
+      Map,
+      Set,
+      Object,
+      Array,
+      Promise,
+      parseInt,
+      encodeURIComponent,
+      decodeURIComponent,
+      TextEncoder,
+      btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      navigator: {
+        userAgent: 'Mozilla/5.0 Edg/120.0.0.0',
+        storage: opfsStorage
+      },
+      fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+      chrome: {
+        storage: {
+          local: {
+            get: async (keys) => {
+              if (typeof keys === 'string') return { [keys]: storageData[keys] };
+              if (Array.isArray(keys)) {
+                const out = {};
+                keys.forEach(k => { if (storageData[k] !== undefined) out[k] = storageData[k]; });
+                return out;
+              }
+              return { ...storageData };
+            },
+            set: async (obj) => { Object.assign(storageData, obj); }
+          }
+        },
+        windows: {
+          getAll: async () => currentWindows,
+          onCreated: { addListener: () => {} },
+          onRemoved: { addListener: () => {} }
+        },
+        tabs: {
+          onUpdated: { addListener: () => {} },
+          onRemoved: { addListener: (fn) => listeners.onRemoved.push(fn) },
+          onAttached: { addListener: (fn) => listeners.onAttached.push(fn) },
+          sendMessage: (_tabId, _msg, cb) => cb && cb(null)
+        },
+        alarms: {
+          get: async (name) => createdAlarms.find(a => a.name === name) || null,
+          create: async (name, info) => { createdAlarms.push({ name, ...info }); },
+          onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
+        },
+        downloads: {
+          download: (opts, cb) => {
+            const id = 100 + downloadCalls.length + 1;
+            downloadCalls.push({ id, ...opts });
+            if (cb) cb(id);
+          },
+          erase: (_q, cb) => cb && cb(),
+          search: ({ id }, cb) => cb([{ id, filename: 'Downloads\\RcdRmd\\rcdrmd-dataset.json' }]),
+          onChanged: { addListener: () => {} }
+        },
+        runtime: {
+          lastError: null,
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+          onMessage: { addListener: (fn) => listeners.onMessage.push(fn) }
+        },
+        action: {
+          setBadgeText: async () => {},
+          setBadgeBackgroundColor: async () => {},
+          setBadgeTextColor: async () => {},
+          setIcon: async () => {},
+          setTitle: async () => {}
+        },
+        history: { search: (_q, cb) => cb([]) }
+      }
+    };
+
+    const bgCode = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf-8');
+    vm.createContext(sandbox);
+    vm.runInContext(bgCode, sandbox);
+    return { sandbox, storageData, opfsFiles, createdAlarms, downloadCalls, listeners, setWindows: (w) => { currentWindows = w; } };
+  }
+
+  console.log('\n[Test 13] Verifying 2-hour local dataset save alarm & file contents (titles + channels)...');
+  {
+    const h = createFullBgHarness(
+      { windowNames: { 10: '工作区A', 20: '工作区B' }, lastLocalFileSaveTime: new Date().toISOString() },
+      [
+        { id: 10, tabs: [{ id: 101, index: 0, windowId: 10, url: 'https://www.bilibili.com/video/BV1sampleA1', title: '示例视频A_哔哩哔哩_bilibili' }] },
+        { id: 20, tabs: [{ id: 201, index: 0, windowId: 20, url: 'https://www.bilibili.com/video/BV1sampleB1', title: '示例视频B_哔哩哔哩_bilibili' }] }
+      ]
+    );
+    await h.sandbox.ensureAlarms();
+    const alarm2h = h.createdAlarms.find(a => a.name === 'rcdrmd-2hour-local-save');
+    const alarm30m = h.createdAlarms.find(a => a.name === 'rcdrmd-30min-sync');
+    assert.ok(alarm2h && alarm2h.periodInMinutes === 120);
+    assert.ok(alarm30m && alarm30m.periodInMinutes === 30);
+
+    await new Promise(resolve => {
+      h.listeners.onMessage[0](
+        { type: 'RECORD_TAB_METADATA', data: { bvid: 'BV1sampleA1', url: 'https://www.bilibili.com/video/BV1sampleA1', title: '示例视频A', channel: '示例UP主A' } },
+        { tab: { id: 101, windowId: 10, url: 'https://www.bilibili.com/video/BV1sampleA1', title: '示例视频A_哔哩哔哩_bilibili' } },
+        resolve
+      );
+    });
+    await new Promise(resolve => {
+      h.listeners.onMessage[0](
+        { type: 'RECORD_TAB_METADATA', data: { bvid: 'BV1sampleB1', url: 'https://www.bilibili.com/video/BV1sampleB1', title: '示例视频B', channel: '示例UP主B' } },
+        { tab: { id: 201, windowId: 20, url: 'https://www.bilibili.com/video/BV1sampleB1', title: '示例视频B_哔哩哔哩_bilibili' } },
+        resolve
+      );
+    });
+
+    await h.listeners.onAlarm[0]({ name: 'rcdrmd-2hour-local-save' });
+    assert.ok(h.downloadCalls.length >= 1);
+    const lastDl = h.downloadCalls[h.downloadCalls.length - 1];
+    assert.strictEqual(lastDl.filename, 'RcdRmd/rcdrmd-dataset.json');
+    assert.strictEqual(lastDl.conflictAction, 'overwrite');
+    assert.strictEqual(lastDl.saveAs, false);
+
+    const writtenJson = JSON.parse(Buffer.from(lastDl.url.replace(/^data:application\/json;base64,/, ''), 'base64').toString('utf-8'));
+    const opfsJson = JSON.parse(h.opfsFiles['rcdrmd-dataset.json']);
+    assert.strictEqual(writtenJson.allTrackedHistory['BV1sampleA1'].title, '示例视频A');
+    assert.strictEqual(writtenJson.allTrackedHistory['BV1sampleA1'].channel, '示例UP主A');
+    assert.strictEqual(opfsJson.allTrackedHistory['BV1sampleB1'].title, '示例视频B');
+    assert.strictEqual(opfsJson.allTrackedHistory['BV1sampleB1'].channel, '示例UP主B');
+    assert.strictEqual(writtenJson.browsers['Microsoft Edge'].windows['工作区A'], 1);
+    assert.strictEqual(writtenJson.browsers['Microsoft Edge'].windows['工作区B'], 1);
+    console.log('✅ Test 13 Passed: 2-hour local dataset saved with titles, channels, and isolated workspaces.');
+  }
+
+  console.log('\n[Test 14] Referring to saved OPFS local file when video removed after browser restart (new tabId)...');
+  {
+    const savedOpfsFile = JSON.stringify({
+      version: '1.0.0',
+      updatedAt: '2026-12-02T03:00:00.000Z',
+      browsers: {
+        'Microsoft Edge': {
+          name: 'Microsoft Edge',
+          tabs: [{ tabId: 101, windowId: 1, workspace: '工作区 1', bvid: 'BV1localRec99', title: '本地文件记录的失效课程', channel: '示例频道UP', url: 'https://www.bilibili.com/video/BV1localRec99' }]
+        }
+      },
+      allTrackedHistory: {
+        'BV1localRec99': { bvid: 'BV1localRec99', title: '本地文件记录的失效课程', channel: '示例频道UP', url: 'https://www.bilibili.com/video/BV1localRec99' }
+      },
+      deletedVideos: []
+    });
+
+    const h = createFullBgHarness(
+      { windowNames: { 1001: '工作区 1' }, lastLocalFileSaveTime: new Date().toISOString() },
+      [{ id: 1001, tabs: [{ id: 8888, index: 2, windowId: 1001, url: 'https://www.bilibili.com/video/BV1localRec99', title: '视频去哪了呢？_哔哩哔哩_bilibili' }] }],
+      { 'rcdrmd-dataset.json': savedOpfsFile }
+    );
+
+    await h.sandbox.checkAllTabsHealth('startup');
+    assert.strictEqual(h.storageData.deletedVideos.length, 1);
+    assert.strictEqual(h.storageData.deletedVideos[0].title, '本地文件记录的失效课程');
+    assert.strictEqual(h.storageData.deletedVideos[0].channel, '示例频道UP');
+    console.log('✅ Test 14 Passed: Resolved removed video title & channel directly from saved local file.');
+  }
+
+  console.log('\n[Test 15] Verifying existing invariants (manual close, tab order change, cross-window move, workspace isolation)...');
+  {
+    const h = createFullBgHarness(
+      { windowNames: { 1: '工作区 1', 2: '工作区 2' }, lastLocalFileSaveTime: new Date().toISOString() },
+      [
+        {
+          id: 1,
+          tabs: [
+            { id: 11, index: 0, windowId: 1, url: 'https://www.bilibili.com/video/BV1aaa00001', title: '工作区1视频1_哔哩哔哩_bilibili' },
+            { id: 12, index: 1, windowId: 1, url: 'https://www.bilibili.com/video/BV1aaa00002', title: '工作区1视频2_哔哩哔哩_bilibili' }
+          ]
+        },
+        {
+          id: 2,
+          tabs: [{ id: 21, index: 0, windowId: 2, url: 'https://www.bilibili.com/video/BV1bbb00001', title: '工作区2视频1_哔哩哔哩_bilibili' }]
+        }
+      ]
+    );
+
+    await h.sandbox.checkAllTabsHealth('initial');
+    await h.listeners.onRemoved[0](11);
+    await h.listeners.onAttached[0](12, { newWindowId: 2 });
+    h.setWindows([
+      { id: 1, tabs: [] },
+      {
+        id: 2,
+        tabs: [
+          { id: 12, index: 0, windowId: 2, url: 'https://www.bilibili.com/video/BV1aaa00002', title: '工作区1视频2_哔哩哔哩_bilibili' },
+          { id: 21, index: 1, windowId: 2, url: 'https://www.bilibili.com/video/BV1bbb00001', title: '工作区2视频1_哔哩哔哩_bilibili' }
+        ]
+      }
+    ]);
+
+    await h.sandbox.checkAllTabsHealth('after-reorder-and-close');
+    assert.strictEqual(h.storageData.deletedVideos.length, 0);
+    assert.strictEqual(h.storageData.trackedTabs[11], undefined);
+    assert.strictEqual(h.storageData.trackedTabs[12].workspace, '工作区 2');
+    assert.strictEqual(h.storageData.trackedTabs[21].workspace, '工作区 2');
+    console.log('✅ Test 15 Passed: Manual close ignored, tab reordering safe, workspaces strictly isolated.');
+  }
+
+  console.log('\n[Test 16] Verifying IMPORT_LOCAL_DATASET repairs placeholder deleted records...');
+  {
+    const h = createFullBgHarness(
+      {
+        deletedVideos: [{ id: 'BV1import01', bvid: 'BV1import01', title: '（原视频标题未获取）', channel: '未知UP主', acknowledged: false }],
+        lastLocalFileSaveTime: new Date().toISOString()
+      },
+      []
+    );
+    const resp = await new Promise(resolve => {
+      h.listeners.onMessage[0](
+        {
+          type: 'IMPORT_LOCAL_DATASET',
+          dataset: {
+            allTrackedHistory: {
+              'BV1import01': { bvid: 'BV1import01', title: '导入本地文件恢复的标题', channel: '示例UP主', url: 'https://www.bilibili.com/video/BV1import01' }
+            }
+          }
+        },
+        {},
+        resolve
+      );
+    });
+    assert.strictEqual(resp.success, true);
+    assert.strictEqual(resp.repairedCount, 2);
+    assert.strictEqual(h.storageData.deletedVideos[0].title, '导入本地文件恢复的标题');
+    assert.strictEqual(h.storageData.deletedVideos[0].channel, '示例UP主');
+    console.log('✅ Test 16 Passed: IMPORT_LOCAL_DATASET repaired corrupted deleted record.');
+  }
+
+  console.log('\n[Test 17] Executing Release/content.js to verify DOM title & channel extraction...');
+  {
+    const sentMessages = [];
+    const domMap = {
+      'h1.video-title': { getAttribute: () => '', textContent: '哔哩哔哩官方跨年回放（真实视频）', innerText: '' },
+      '.up-name': { getAttribute: () => '', textContent: '示例频道UP', innerText: '' }
+    };
+    const contentSandbox = {
+      console,
+      URL,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      performance: { getEntriesByType: () => [] },
+      window: { location: { href: 'https://www.bilibili.com/video/BV1content01' }, addEventListener: () => {} },
+      document: {
+        title: '哔哩哔哩官方跨年回放（真实视频）_哔哩哔哩_bilibili',
+        referrer: '',
+        body: {},
+        querySelector: (sel) => domMap[sel] || null,
+        addEventListener: () => {}
+      },
+      chrome: {
+        runtime: {
+          id: 'test-ext-id',
+          sendMessage: async (payload) => { sentMessages.push(payload); },
+          onMessage: { addListener: () => {} }
+        }
+      }
+    };
+    const contentCode = fs.readFileSync(path.join(__dirname, '..', 'content.js'), 'utf-8');
+    vm.createContext(contentSandbox);
+    vm.runInContext(contentCode, contentSandbox);
+    assert.strictEqual(sentMessages.length, 1);
+    assert.strictEqual(sentMessages[0].data.title, '哔哩哔哩官方跨年回放（真实视频）');
+    assert.strictEqual(sentMessages[0].data.channel, '示例频道UP');
+    console.log('✅ Test 17 Passed: content.js extracted title & channel cleanly via textContent.');
+  }
+
+  console.log('\n[Test 18] Verifying permanent top landing tab is never confused with a middle deleted video tab...');
+  {
+    const h = createFullBgHarness(
+      { windowNames: { 1: '工作区 1' }, lastLocalFileSaveTime: new Date().toISOString() },
+      [
+        {
+          id: 1,
+          tabs: [
+            { id: 100, index: 0, windowId: 1, url: 'https://www.bilibili.com/', title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili' },
+            { id: 101, index: 1, windowId: 1, url: 'https://www.bilibili.com/video/BV1keep0001', title: '保留的视频A_哔哩哔哩_bilibili' },
+            { id: 102, index: 2, windowId: 1, url: 'https://www.bilibili.com/video/BV1midDel01', title: '中间被删除的示例视频_哔哩哔哩_bilibili' },
+            { id: 103, index: 3, windowId: 1, url: 'https://www.bilibili.com/video/BV1keep0002', title: '保留的视频B_哔哩哔哩_bilibili' }
+          ]
+        }
+      ]
+    );
+    await h.sandbox.checkAllTabsHealth('initial');
+    assert.strictEqual(h.storageData.deletedVideos.length, 0);
+
+    h.setWindows([
+      {
+        id: 1,
+        tabs: [
+          { id: 100, index: 0, windowId: 1, url: 'https://www.bilibili.com/', title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili' },
+          { id: 101, index: 1, windowId: 1, url: 'https://www.bilibili.com/video/BV1keep0001', title: '保留的视频A_哔哩哔哩_bilibili' },
+          { id: 102, index: 2, windowId: 1, url: 'https://www.bilibili.com/', title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili' },
+          { id: 103, index: 3, windowId: 1, url: 'https://www.bilibili.com/video/BV1keep0002', title: '保留的视频B_哔哩哔哩_bilibili' }
+        ]
+      }
+    ]);
+    await h.sandbox.checkAllTabsHealth('after-middle-redirect');
+    assert.strictEqual(h.storageData.deletedVideos.length, 1);
+    assert.strictEqual(h.storageData.deletedVideos[0].bvid, 'BV1midDel01');
+    assert.strictEqual(h.storageData.deletedVideos[0].title, '中间被删除的示例视频');
+    assert.strictEqual(h.storageData.trackedTabs[100].isBilibiliVideo, false);
+    assert.strictEqual(h.storageData.trackedTabs[100].channel, '');
+    console.log('✅ Test 18 Passed: Permanent top landing tab ignored while middle redirected video tab was captured.');
+  }
+
+  console.log('\n🎉 ALL 18 CROSS-CHECK & VM INTEGRATION TESTS PASSED SUCCESSFULLY! 🎉');
 })().catch(err => {
   console.error('❌ VM Integration Test failed:', err);
   process.exit(1);

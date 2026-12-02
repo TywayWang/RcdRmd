@@ -17,11 +17,27 @@
       .trim();
   }
 
-  // Helper to extract BVID from URL
+  // Helper to extract BVID from URL (path or query parameter)
   function extractBvid(url) {
     if (!url) return '';
-    const match = url.match(/\/video\/(BV[0-9a-zA-Z]+)/i);
-    return match ? match[1] : '';
+    const pathMatch = url.match(/\/video\/(BV[0-9a-zA-Z]+)/i);
+    if (pathMatch) return pathMatch[1];
+    const queryMatch = url.match(/[?&]bvid=(BV[0-9a-zA-Z]+)/i);
+    return queryMatch ? queryMatch[1] : '';
+  }
+
+  // Check if text is a generic Bilibili homepage title or URL rather than a video title
+  function isHomepageOrUrlTitle(text) {
+    if (!text) return false;
+    const t = text.trim();
+    const lower = t.toLowerCase();
+    return (
+      t === '哔哩哔哩' ||
+      lower === 'bilibili' ||
+      t === '哔哩哔哩-bilibili' ||
+      /^哔哩哔哩\s*[（(].*干杯/i.test(t) ||
+      /^(https?:\/\/)?(www\.)?bilibili\.com(\/|$)/i.test(t)
+    );
   }
 
   // Error title patterns representing Bilibili video deletion / removal pages
@@ -58,8 +74,7 @@
       t === 'B站页面' ||
       t === 'B站标签页' ||
       t === 'B站首页' ||
-      t.startsWith('哔哩哔哩') ||
-      t.startsWith('bilibili')
+      isHomepageOrUrlTitle(t)
     ) {
       return false;
     }
@@ -68,30 +83,51 @@
 
   // Extract video title from DOM
   function extractTitle() {
-    // 1. Video title element
-    const titleEl = document.querySelector('h1.video-title') ||
-                    document.querySelector('.video-info-title-inner') ||
-                    document.querySelector('h1.title') ||
-                    document.querySelector('.media-info-title') ||
-                    document.querySelector('.season-title');
-    if (titleEl) {
-      const candidate = (titleEl.getAttribute('title') || titleEl.innerText || '').trim();
-      if (isValidVideoTitle(candidate)) {
-        return cleanTitle(candidate);
+    // 1. Video title element (use textContent fallback so background/unpainted tabs still resolve)
+    const titleSelectors = [
+      'h1.video-title',
+      '.video-info-title-inner',
+      '.video-info-title h1',
+      'h1.title',
+      '.media-info-title',
+      '.season-title',
+      '[class*="mediainfo_mediaTitle"]',
+      'h1[data-title]'
+    ];
+    for (const sel of titleSelectors) {
+      const titleEl = document.querySelector(sel);
+      if (titleEl) {
+        const candidate = (
+          titleEl.getAttribute('title') ||
+          titleEl.getAttribute('data-title') ||
+          titleEl.textContent ||
+          titleEl.innerText ||
+          ''
+        ).trim();
+        if (isValidVideoTitle(candidate)) {
+          return cleanTitle(candidate);
+        }
       }
     }
 
-    // 2. Open Graph meta tag
-    const ogTitle = document.querySelector('meta[property="og:title"]');
-    if (ogTitle && ogTitle.content) {
-      const candidate = cleanTitle(ogTitle.content);
-      if (isValidVideoTitle(candidate)) {
-        return candidate;
+    // 2. Open Graph / meta title tags
+    const metaSelectors = [
+      'meta[property="og:title"]',
+      'meta[name="title"]',
+      'meta[itemprop="name"]'
+    ];
+    for (const sel of metaSelectors) {
+      const metaEl = document.querySelector(sel);
+      if (metaEl && metaEl.content) {
+        const candidate = cleanTitle(metaEl.content);
+        if (isValidVideoTitle(candidate)) {
+          return candidate;
+        }
       }
     }
 
     // 3. Document title fallback (must NOT be an error or homepage title)
-    if (document.title && !document.title.startsWith('哔哩哔哩') && !document.title.startsWith('bilibili')) {
+    if (document.title && !isHomepageOrUrlTitle(document.title)) {
       const candidate = cleanTitle(document.title);
       if (isValidVideoTitle(candidate)) {
         return candidate;
@@ -104,17 +140,30 @@
   // Extract channel (UP主) name from DOM
   function extractChannel() {
     // 1. Standard UP master name elements
-    const channelEl = document.querySelector('.up-name') ||
-                      document.querySelector('.up-detail-top .up-name') ||
-                      document.querySelector('.username') ||
-                      document.querySelector('.up-info--right .name .name-text') ||
-                      document.querySelector('a.up-name') ||
-                      document.querySelector('.member-info .name') ||
-                      document.querySelector('.staff-name');
-    if (channelEl) {
-      const candidate = (channelEl.innerText || channelEl.getAttribute('title') || '').trim();
-      if (candidate && candidate !== '未知UP主') {
-        return candidate;
+    const channelSelectors = [
+      '.up-name',
+      '.up-detail-top .up-name',
+      '.up-info-container .up-name',
+      '.up-info__name',
+      '.up-card .up-name',
+      '.username',
+      '.up-info--right .name .name-text',
+      'a.up-name',
+      '.member-info .name',
+      '.staff-name'
+    ];
+    for (const sel of channelSelectors) {
+      const channelEl = document.querySelector(sel);
+      if (channelEl) {
+        const candidate = (
+          channelEl.textContent ||
+          channelEl.getAttribute('title') ||
+          channelEl.innerText ||
+          ''
+        ).trim();
+        if (candidate && candidate !== '未知UP主') {
+          return candidate;
+        }
       }
     }
 
@@ -192,15 +241,25 @@
   // Safe context validity check to prevent "Extension context invalidated" errors upon extension reload
   let pollInterval = null;
   let observer = null;
+  let scanThrottleTimer = null;
+  let lastReportedKey = '';
 
   function isExtensionContextValid() {
     return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.id);
   }
 
-  function cleanup() {
+  function stopPolling() {
     if (pollInterval) {
       clearInterval(pollInterval);
       pollInterval = null;
+    }
+  }
+
+  function cleanup() {
+    stopPolling();
+    if (scanThrottleTimer) {
+      clearTimeout(scanThrottleTimer);
+      scanThrottleTimer = null;
     }
     if (observer) {
       observer.disconnect();
@@ -247,17 +306,22 @@
     }
 
     // If on a video page
-    if (bvid || currentUrl.includes('/video/') || currentUrl.includes('/bangumi/play/')) {
+    if (bvid || currentUrl.includes('/video/') || currentUrl.includes('/bangumi/play/') ||
+        currentUrl.includes('/festival/') || currentUrl.includes('/cheese/play/')) {
       const deletedCheck = checkIsDeletedOrRemoved();
       if (deletedCheck.isDeleted) {
-        safeSendMessage({
-          type: 'VIDEO_DELETED_DETECTED',
-          data: {
-            bvid: bvid,
-            url: currentUrl,
-            reason: deletedCheck.reason
-          }
-        });
+        const deletedKey = `DELETED|${bvid}|${currentUrl}|${deletedCheck.reason}`;
+        if (lastReportedKey !== deletedKey) {
+          lastReportedKey = deletedKey;
+          safeSendMessage({
+            type: 'VIDEO_DELETED_DETECTED',
+            data: {
+              bvid: bvid,
+              url: currentUrl,
+              reason: deletedCheck.reason
+            }
+          });
+        }
         return;
       }
 
@@ -265,36 +329,50 @@
       const channel = extractChannel();
 
       if (title || channel || bvid) {
-        safeSendMessage({
-          type: 'RECORD_TAB_METADATA',
-          data: {
-            bvid: bvid,
-            url: currentUrl,
-            title: title,
-            channel: channel
-          }
-        });
+        const recordKey = `META|${bvid}|${currentUrl}|${title}|${channel}`;
+        if (lastReportedKey !== recordKey) {
+          lastReportedKey = recordKey;
+          safeSendMessage({
+            type: 'RECORD_TAB_METADATA',
+            data: {
+              bvid: bvid,
+              url: currentUrl,
+              title: title,
+              channel: channel
+            }
+          });
+        }
       }
     }
+  }
+
+  function scheduleScan() {
+    if (scanThrottleTimer) return;
+    scanThrottleTimer = setTimeout(() => {
+      scanThrottleTimer = null;
+      scanPage();
+    }, 300);
   }
 
   // Scan immediately if extension context is valid
   if (isExtensionContextValid()) {
     scanPage();
 
-    // Polling / retry scanning as SPA elements render
+    // Polling / retry scanning as SPA elements render; keep MutationObserver alive for later SPA transitions
     let attempts = 0;
     pollInterval = setInterval(() => {
       attempts++;
       scanPage();
-      if (attempts >= 8 || !isExtensionContextValid()) {
+      if (!isExtensionContextValid()) {
         cleanup();
+      } else if (attempts >= 15) {
+        stopPolling();
       }
     }, 1000);
 
-    // Observe DOM changes for SPA navigation
+    // Observe DOM changes for SPA navigation (kept active across page lifetime)
     observer = new MutationObserver(() => {
-      scanPage();
+      scheduleScan();
     });
 
     if (document.body) {
@@ -306,6 +384,9 @@
         }
       });
     }
+
+    window.addEventListener('popstate', scheduleScan);
+    window.addEventListener('hashchange', scheduleScan);
 
     // Listen for messages from background
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

@@ -36,10 +36,10 @@ If you frequently open tens or hundreds of Bilibili (`https://www.bilibili.com/`
    Scans all open browser windows independently. The extension popup displays the Bilibili tab count for the **current window/workspace** while providing a unified view and quick switcher across all windows.
 4. **Yellow Notification Symbol**:
    Illuminates a prominent yellow warning badge (`#FFB800`) and yellow alert icon (`icon-yellow-*.png`) next to the address bar whenever a video is removed or deleted.
-5. **Cross-Browser 30-Minute Sync & Adjacent Dataset Cross-Check**:
-   Every 30 minutes, open tabs are cross-checked against the previous snapshot (ignoring manually closed tabs or intentionally opened homepages) and synchronized between Microsoft Edge, Google Chrome, and Chrome Canary via a lightweight, zero-dependency local sync server.
+5. **2-Hour Local Dataset Backup & 30-Minute Cross-Browser Sync**:
+   Every 30 minutes, open tabs are cross-checked against the previous snapshot (ignoring manually closed tabs, tab reordering, or intentionally opened homepages) and synced across browsers when the optional sync server is running. Every 2 hours, the extension automatically updates a persistent local JSON dataset file (`Downloads/RcdRmd/rcdrmd-dataset.json` + OPFS `rcdrmd-dataset.json`) containing all open video titles and corresponding channel names, and refers to it automatically (or via manual JSON import) to display titles and channels when videos are removed.
 6. **Recovery & Search Tools**:
-   From the dropdown menu, search for reuploads/archives on Bilibili with one click, check the Wayback Machine for snapshots, copy metadata, or export records to **JSON** or **CSV (Excel)**.
+   From the dropdown menu, search for reuploads/archives on Bilibili with one click, check the Wayback Machine for snapshots, copy metadata, import a saved local dataset JSON to repair missing titles, or export records to **JSON** or **CSV (Excel)**.
 
 ---
 
@@ -53,8 +53,8 @@ If you frequently open tens or hundreds of Bilibili (`https://www.bilibili.com/`
 2. **重定向与失效页面双重捕获**：精准捕捉视频标签跳转至首页或显示“视频去哪儿了？”的行为，通过多级本地缓存与浏览器历史记录（`chrome.history`）回溯还原原始标题与 UP 主；
 3. **多窗口/工作区感知**：支持多窗口与 Edge 工作区独立计数，弹窗精确展示当前窗口标签数，并支持全工作区聚合、自定义重命名与一键切换；
 4. **黄色图标告警**：有视频被删时，地址栏旁扩展图标立即切换为黄色警示感叹号徽章；
-5. **每30分钟相邻数据集比对与跨端同步**：内置定时任务，自动比对相邻周期标签快照（排除手动关闭标签或主动打开B站首页的正常操作），并联动本地轻量服务打通 Edge、Chrome 与 Canary；
-6. **补档与导出**：一键在 B 站搜索补档、查询网页历史快照，支持一键导出为 JSON / CSV (Excel)。
+5. **每 2 小时本地数据集持久化与每 30 分钟相邻比对**：内置定时任务，每 30 分钟自动比对相邻周期标签快照（排除手动关闭标签、标签顺序调整或主动打开B站首页的正常操作）；每 2 小时自动将所有已打开视频的标题和 UP 主名称保存/更新至本地文件（`Downloads/RcdRmd/rcdrmd-dataset.json` 及扩展内部 OPFS 文件），视频失效时自动对照该本地文件恢复展示原标题和 UP 主；如开启本地轻量同步服务，也可跨 Edge、Chrome 与 Canary 同步；
+6. **补档、本地恢复与导出**：一键在 B 站搜索补档、查询网页历史快照，支持从本地保存的 JSON 数据集文件一键恢复失效视频标题，并支持导出为 JSON / CSV (Excel)。
 
 ---
 
@@ -128,7 +128,7 @@ RcdRmd/
 ## 🔒 Privacy & Security
 
 - **100% Local**: No personal browsing data, tab history, or account credentials are sent to any remote cloud server.
-- **Local Storage Only**: All dataset records reside exclusively on your machine (`chrome.storage.local` and `sync-server/rcdrmd-dataset.json`).
+- **Local Storage Only**: All dataset records reside exclusively on your machine (`chrome.storage.local`, Origin Private File System, `Downloads/RcdRmd/rcdrmd-dataset.json`, and optional `sync-server/rcdrmd-dataset.json`).
 - **Local Sync Auth**: The local sync server only accepts requests carrying the shared `X-RcdRmd-Token` header and does not send a CORS `Access-Control-Allow-Origin: *` header to unauthenticated callers, so an arbitrary visited web page cannot read or pollute the dataset.
 - **Open Source**: Full transparency, zero external analytics, zero tracking.
 

@@ -40,6 +40,19 @@ const ERROR_TITLE_PATTERNS = [
   /^(B站视频|B站页面|B站标签页|B站首页)$/i
 ];
 
+function isHomepageOrUrlTitle(text) {
+  if (!text) return false;
+  const t = text.trim();
+  const lower = t.toLowerCase();
+  return (
+    t === '哔哩哔哩' ||
+    lower === 'bilibili' ||
+    t === '哔哩哔哩-bilibili' ||
+    /^哔哩哔哩\s*[（(].*干杯/i.test(t) ||
+    /^(https?:\/\/)?(www\.)?bilibili\.com(\/|$)/i.test(t)
+  );
+}
+
 function isDeletedOrErrorText(text) {
   if (!text) return false;
   const raw = text.trim();
@@ -61,12 +74,64 @@ function isValidVideoTitle(text) {
     t === 'B站页面' ||
     t === 'B站标签页' ||
     t === 'B站首页' ||
-    t.startsWith('哔哩哔哩') ||
-    t.startsWith('bilibili')
+    isHomepageOrUrlTitle(t)
   ) {
     return false;
   }
   return !isDeletedOrErrorText(t);
+}
+
+function isValidChannel(channel) {
+  return Boolean(channel && typeof channel === 'string' && channel.trim() && channel.trim() !== '未知UP主');
+}
+
+function extractBvid(url) {
+  if (!url) return '';
+  const pathMatch = url.match(/\/video\/(BV[0-9a-zA-Z]+)/i);
+  if (pathMatch) return pathMatch[1];
+  const queryMatch = url.match(/[?&]bvid=(BV[0-9a-zA-Z]+)/i);
+  return queryMatch ? queryMatch[1] : '';
+}
+
+function extractVideoKey(url) {
+  if (!url) return '';
+  const bvid = extractBvid(url);
+  if (bvid) return bvid;
+  const avMatch = url.match(/\/video\/(av\d+)/i);
+  if (avMatch) return avMatch[1].toLowerCase();
+  const bangumiMatch = url.match(/\/bangumi\/play\/((?:ep|ss)\d+)/i);
+  if (bangumiMatch) return `bangumi:${bangumiMatch[1].toLowerCase()}`;
+  const cheeseMatch = url.match(/\/cheese\/play\/((?:ep|ss)\d+)/i);
+  if (cheeseMatch) return `cheese:${cheeseMatch[1].toLowerCase()}`;
+  return '';
+}
+
+function lookupFromDatasetHistory(dataObj, item) {
+  const url = item.originalUrl || item.url || '';
+  const bvid = item.bvid || extractBvid(url);
+  const videoKey = bvid || item.videoKey || extractVideoKey(url);
+  const history = dataObj.allTrackedHistory || {};
+  const candidates = [];
+  if (bvid && history[bvid]) candidates.push(history[bvid]);
+  if (videoKey && history[videoKey]) candidates.push(history[videoKey]);
+  for (const bData of Object.values(dataObj.browsers || {})) {
+    for (const t of (bData.tabs || [])) {
+      const tUrl = t.url || '';
+      const tBvid = t.bvid || extractBvid(tUrl);
+      const tKey = tBvid || extractVideoKey(tUrl);
+      if ((bvid && tBvid === bvid) || (videoKey && tKey === videoKey)) {
+        candidates.push(t);
+      }
+    }
+  }
+  let title = '';
+  let channel = '';
+  for (const c of candidates) {
+    if (!title && isValidVideoTitle(c.title)) title = cleanTitle(c.title);
+    if (!channel && isValidChannel(c.channel)) channel = c.channel.trim();
+    if (title && channel) break;
+  }
+  return { title, channel };
 }
 
 function loadDataset() {
@@ -188,18 +253,27 @@ const server = http.createServer((req, res) => {
           tabs: incomingTabs
         };
 
-        // 2. Cache tracked video titles in history
+        // 2. Merge tracked video titles & channels in history without clobbering existing fields
         if (!dataset.allTrackedHistory) dataset.allTrackedHistory = {};
         incomingTabs.forEach(t => {
-          if (t.bvid && t.title && isValidVideoTitle(t.title)) {
-            dataset.allTrackedHistory[t.bvid] = {
-              title: t.title,
-              channel: t.channel || '',
-              browser: browserName,
-              workspace: t.workspace || '',
-              lastSeen: new Date().toISOString()
-            };
-          }
+          const bvid = t.bvid || extractBvid(t.url);
+          const videoKey = bvid || extractVideoKey(t.url);
+          if (!videoKey) return;
+          const validTitle = isValidVideoTitle(t.title) ? cleanTitle(t.title) : '';
+          const validChannel = isValidChannel(t.channel) ? t.channel.trim() : '';
+          if (!validTitle && !validChannel) return;
+
+          const existing = dataset.allTrackedHistory[videoKey] || {};
+          dataset.allTrackedHistory[videoKey] = {
+            bvid: bvid || existing.bvid || '',
+            videoKey,
+            title: validTitle || (isValidVideoTitle(existing.title) ? cleanTitle(existing.title) : ''),
+            channel: validChannel || (isValidChannel(existing.channel) ? existing.channel.trim() : ''),
+            url: t.url || existing.url || '',
+            browser: browserName,
+            workspace: t.workspace || existing.workspace || '',
+            lastSeen: new Date().toISOString()
+          };
         });
 
         // 3. Merge deleted videos (ignoring any legacy false HTTP 412 / network errors)
@@ -210,11 +284,12 @@ const server = http.createServer((req, res) => {
             return;
           }
 
-          if (!isValidVideoTitle(delItem.title) && delItem.bvid && dataset.allTrackedHistory && isValidVideoTitle(dataset.allTrackedHistory[delItem.bvid]?.title)) {
-            delItem.title = dataset.allTrackedHistory[delItem.bvid].title;
+          const histMatch = lookupFromDatasetHistory(dataset, delItem);
+          if (!isValidVideoTitle(delItem.title) && histMatch.title) {
+            delItem.title = histMatch.title;
           }
-          if ((!delItem.channel || delItem.channel === '未知UP主') && delItem.bvid && dataset.allTrackedHistory?.[delItem.bvid]?.channel) {
-            delItem.channel = dataset.allTrackedHistory[delItem.bvid].channel;
+          if (!isValidChannel(delItem.channel) && histMatch.channel) {
+            delItem.channel = histMatch.channel;
           }
 
           const matchIdx = dataset.deletedVideos.findIndex(v =>
@@ -229,30 +304,33 @@ const server = http.createServer((req, res) => {
             });
             console.log(`[Sync Server] ⚠️ Registered DELETED video from ${browserName}: "${delItem.title}" (${delItem.channel})`);
           } else {
+            const target = dataset.deletedVideos[matchIdx];
             if (isValidVideoTitle(delItem.title)) {
-              dataset.deletedVideos[matchIdx].title = delItem.title;
-            } else if (!isValidVideoTitle(dataset.deletedVideos[matchIdx].title) && delItem.bvid && dataset.allTrackedHistory && isValidVideoTitle(dataset.allTrackedHistory[delItem.bvid]?.title)) {
-              dataset.deletedVideos[matchIdx].title = dataset.allTrackedHistory[delItem.bvid].title;
+              target.title = cleanTitle(delItem.title);
+            } else if (!isValidVideoTitle(target.title) && histMatch.title) {
+              target.title = histMatch.title;
             }
-            if (delItem.channel && delItem.channel !== '未知UP主') {
-              dataset.deletedVideos[matchIdx].channel = delItem.channel;
+            if (isValidChannel(delItem.channel)) {
+              target.channel = delItem.channel.trim();
+            } else if (!isValidChannel(target.channel) && histMatch.channel) {
+              target.channel = histMatch.channel;
             }
           }
         });
 
-        dataset.deletedVideos = dataset.deletedVideos.filter(v => {
-          const r = (v.reason || '').toLowerCase();
-          return !r.includes('http 412') && !r.includes('http 403') && !r.includes('http 429') && !r.includes('http 5');
-        });
-
-        dataset.deletedVideos.forEach(v => {
-          if (!isValidVideoTitle(v.title) && v.bvid && dataset.allTrackedHistory && isValidVideoTitle(dataset.allTrackedHistory[v.bvid]?.title)) {
-            v.title = dataset.allTrackedHistory[v.bvid].title;
-          }
-          if ((!v.channel || v.channel === '未知UP主') && v.bvid && dataset.allTrackedHistory?.[v.bvid]?.channel && dataset.allTrackedHistory[v.bvid].channel !== '未知UP主') {
-            v.channel = dataset.allTrackedHistory[v.bvid].channel;
-          }
-        });
+        dataset.deletedVideos = dataset.deletedVideos
+          .filter(v => {
+            const r = (v.reason || '').toLowerCase();
+            return !r.includes('http 412') && !r.includes('http 403') && !r.includes('http 429') && !r.includes('http 5');
+          })
+          .map(v => {
+            if (!isValidVideoTitle(v.title) || !isValidChannel(v.channel)) {
+              const histMatch = lookupFromDatasetHistory(dataset, v);
+              if (!isValidVideoTitle(v.title) && histMatch.title) v.title = histMatch.title;
+              if (!isValidChannel(v.channel) && histMatch.channel) v.channel = histMatch.channel;
+            }
+            return v;
+          });
 
         saveDataset(dataset);
 
@@ -273,7 +351,8 @@ const server = http.createServer((req, res) => {
           serverTime: new Date().toISOString(),
           activeBrowsers: Object.keys(dataset.browsers),
           allOpeningTabs: allOpeningTabs,
-          deletedVideos: dataset.deletedVideos
+          deletedVideos: dataset.deletedVideos,
+          allTrackedHistory: dataset.allTrackedHistory || {}
         }));
       } catch (err) {
         console.error('[Sync Server] Error processing sync request:', err);

@@ -80,6 +80,20 @@ def clean_title(text):
     return t.strip()
 
 
+def is_homepage_or_url_title(text):
+    if not text:
+        return False
+    t = text.strip()
+    lower = t.lower()
+    return (
+        t == '哔哩哔哩'
+        or lower == 'bilibili'
+        or t == '哔哩哔哩-bilibili'
+        or bool(re.match(r'^哔哩哔哩\s*[（(].*干杯', t, re.IGNORECASE))
+        or bool(re.match(r'^(https?://)?(www\.)?bilibili\.com(/|$)', t, re.IGNORECASE))
+    )
+
+
 def is_deleted_or_error_text(text):
     if not text:
         return False
@@ -95,9 +109,70 @@ def is_valid_video_title(text):
     if not text:
         return False
     t = clean_title(text)
-    if not t or t in ['B站视频', 'B站页面', 'B站标签页', 'B站首页'] or t.startswith('哔哩哔哩') or t.startswith('bilibili'):
+    if not t or t in ['B站视频', 'B站页面', 'B站标签页', 'B站首页'] or is_homepage_or_url_title(t):
         return False
     return not is_deleted_or_error_text(t)
+
+
+def is_valid_channel(channel):
+    return bool(channel and isinstance(channel, str) and channel.strip() and channel.strip() != '未知UP主')
+
+
+def extract_bvid(url):
+    if not url:
+        return ''
+    m = re.search(r'/video/(BV[0-9a-zA-Z]+)', url, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    q = re.search(r'[?&]bvid=(BV[0-9a-zA-Z]+)', url, re.IGNORECASE)
+    return q.group(1) if q else ''
+
+
+def extract_video_key(url):
+    if not url:
+        return ''
+    bvid = extract_bvid(url)
+    if bvid:
+        return bvid
+    av = re.search(r'/video/(av\d+)', url, re.IGNORECASE)
+    if av:
+        return av.group(1).lower()
+    bangumi = re.search(r'/bangumi/play/((?:ep|ss)\d+)', url, re.IGNORECASE)
+    if bangumi:
+        return f"bangumi:{bangumi.group(1).lower()}"
+    cheese = re.search(r'/cheese/play/((?:ep|ss)\d+)', url, re.IGNORECASE)
+    if cheese:
+        return f"cheese:{cheese.group(1).lower()}"
+    return ''
+
+
+def lookup_from_dataset_history(data_obj, item):
+    url = item.get("originalUrl") or item.get("url") or ""
+    bvid = item.get("bvid") or extract_bvid(url)
+    video_key = bvid or item.get("videoKey") or extract_video_key(url)
+    history = data_obj.get("allTrackedHistory", {})
+    candidates = []
+    if bvid and bvid in history:
+        candidates.append(history[bvid])
+    if video_key and video_key in history:
+        candidates.append(history[video_key])
+    for b_data in data_obj.get("browsers", {}).values():
+        for t in b_data.get("tabs", []):
+            t_url = t.get("url") or ""
+            t_bvid = t.get("bvid") or extract_bvid(t_url)
+            t_key = t_bvid or extract_video_key(t_url)
+            if (bvid and t_bvid == bvid) or (video_key and t_key == video_key):
+                candidates.append(t)
+    title = ""
+    channel = ""
+    for c in candidates:
+        if not title and is_valid_video_title(c.get("title")):
+            title = clean_title(c.get("title"))
+        if not channel and is_valid_channel(c.get("channel")):
+            channel = c.get("channel").strip()
+        if title and channel:
+            break
+    return title, channel
 
 
 class SyncHandler(BaseHTTPRequestHandler):
@@ -191,16 +266,27 @@ class SyncHandler(BaseHTTPRequestHandler):
                 if "allTrackedHistory" not in dataset:
                     dataset["allTrackedHistory"] = {}
                 for t in incoming_tabs:
-                    bvid = t.get("bvid")
-                    title = t.get("title")
-                    if bvid and title and is_valid_video_title(title):
-                        dataset["allTrackedHistory"][bvid] = {
-                            "title": title,
-                            "channel": t.get("channel", ""),
-                            "browser": browser_name,
-                            "workspace": t.get("workspace", ""),
-                            "lastSeen": datetime.utcnow().isoformat() + "Z"
-                        }
+                    t_url = t.get("url") or ""
+                    bvid = t.get("bvid") or extract_bvid(t_url)
+                    video_key = bvid or extract_video_key(t_url)
+                    if not video_key:
+                        continue
+                    valid_title = clean_title(t.get("title")) if is_valid_video_title(t.get("title")) else ""
+                    valid_channel = t.get("channel").strip() if is_valid_channel(t.get("channel")) else ""
+                    if not valid_title and not valid_channel:
+                        continue
+
+                    existing = dataset["allTrackedHistory"].get(video_key, {})
+                    dataset["allTrackedHistory"][video_key] = {
+                        "bvid": bvid or existing.get("bvid", ""),
+                        "videoKey": video_key,
+                        "title": valid_title or (clean_title(existing.get("title")) if is_valid_video_title(existing.get("title")) else ""),
+                        "channel": valid_channel or (existing.get("channel").strip() if is_valid_channel(existing.get("channel")) else ""),
+                        "url": t_url or existing.get("url", ""),
+                        "browser": browser_name,
+                        "workspace": t.get("workspace") or existing.get("workspace", ""),
+                        "lastSeen": datetime.utcnow().isoformat() + "Z"
+                    }
 
                 if "deletedVideos" not in dataset:
                     dataset["deletedVideos"] = []
@@ -210,16 +296,13 @@ class SyncHandler(BaseHTTPRequestHandler):
                         continue
                     bvid = del_item.get("bvid")
                     item_id = del_item.get("id")
+                    hist_title, hist_channel = lookup_from_dataset_history(dataset, del_item)
 
-                    if not is_valid_video_title(del_item.get("title")) and bvid and bvid in dataset.get("allTrackedHistory", {}):
-                        hist_title = dataset["allTrackedHistory"][bvid].get("title")
-                        if is_valid_video_title(hist_title):
-                            del_item["title"] = hist_title
+                    if not is_valid_video_title(del_item.get("title")) and hist_title:
+                        del_item["title"] = hist_title
 
-                    if (not del_item.get("channel") or del_item.get("channel") == "未知UP主") and bvid and bvid in dataset.get("allTrackedHistory", {}):
-                        hist_channel = dataset["allTrackedHistory"][bvid].get("channel")
-                        if hist_channel and hist_channel != "未知UP主":
-                            del_item["channel"] = hist_channel
+                    if not is_valid_channel(del_item.get("channel")) and hist_channel:
+                        del_item["channel"] = hist_channel
 
                     match_idx = -1
                     for idx, v in enumerate(dataset["deletedVideos"]):
@@ -233,33 +316,29 @@ class SyncHandler(BaseHTTPRequestHandler):
                         dataset["deletedVideos"].insert(0, del_item_copy)
                         print(f"[Sync Server] [!] Registered DELETED video from {browser_name}: {del_item.get('title')}")
                     else:
+                        target = dataset["deletedVideos"][match_idx]
                         if is_valid_video_title(del_item.get("title")):
-                            dataset["deletedVideos"][match_idx]["title"] = del_item["title"]
-                        elif not is_valid_video_title(dataset["deletedVideos"][match_idx].get("title")) and bvid and bvid in dataset.get("allTrackedHistory", {}):
-                            hist_title = dataset["allTrackedHistory"][bvid].get("title")
-                            if is_valid_video_title(hist_title):
-                                dataset["deletedVideos"][match_idx]["title"] = hist_title
-                        if del_item.get("channel") and del_item.get("channel") != "未知UP主":
-                            dataset["deletedVideos"][match_idx]["channel"] = del_item["channel"]
+                            target["title"] = clean_title(del_item["title"])
+                        elif not is_valid_video_title(target.get("title")) and hist_title:
+                            target["title"] = hist_title
+                        if is_valid_channel(del_item.get("channel")):
+                            target["channel"] = del_item["channel"].strip()
+                        elif not is_valid_channel(target.get("channel")) and hist_channel:
+                            target["channel"] = hist_channel
 
-                dataset["deletedVideos"] = [
-                    v for v in dataset["deletedVideos"]
-                    if "http 412" not in (v.get("reason") or "").lower()
-                    and "http 403" not in (v.get("reason") or "").lower()
-                    and "http 429" not in (v.get("reason") or "").lower()
-                    and "http 5" not in (v.get("reason") or "").lower()
-                ]
-
+                cleaned_deleted = []
                 for v in dataset["deletedVideos"]:
-                    v_bvid = v.get("bvid")
-                    if not is_valid_video_title(v.get("title")) and v_bvid and v_bvid in dataset.get("allTrackedHistory", {}):
-                        hist_t = dataset["allTrackedHistory"][v_bvid].get("title")
-                        if is_valid_video_title(hist_t):
-                            v["title"] = hist_t
-                    if (not v.get("channel") or v.get("channel") == "未知UP主") and v_bvid and v_bvid in dataset.get("allTrackedHistory", {}):
-                        hist_c = dataset["allTrackedHistory"][v_bvid].get("channel")
-                        if hist_c and hist_c != "未知UP主":
-                            v["channel"] = hist_c
+                    r = (v.get("reason") or "").lower()
+                    if "http 412" in r or "http 403" in r or "http 429" in r or "http 5" in r:
+                        continue
+                    if not is_valid_video_title(v.get("title")) or not is_valid_channel(v.get("channel")):
+                        ht, hc = lookup_from_dataset_history(dataset, v)
+                        if not is_valid_video_title(v.get("title")) and ht:
+                            v["title"] = ht
+                        if not is_valid_channel(v.get("channel")) and hc:
+                            v["channel"] = hc
+                    cleaned_deleted.append(v)
+                dataset["deletedVideos"] = cleaned_deleted
 
                 save_dataset(dataset)
 
@@ -278,7 +357,8 @@ class SyncHandler(BaseHTTPRequestHandler):
                     "serverTime": datetime.utcnow().isoformat() + "Z",
                     "activeBrowsers": list(dataset.get("browsers", {}).keys()),
                     "allOpeningTabs": all_tabs,
-                    "deletedVideos": dataset.get("deletedVideos", [])
+                    "deletedVideos": dataset.get("deletedVideos", []),
+                    "allTrackedHistory": dataset.get("allTrackedHistory", {})
                 }
                 self.wfile.write(json.dumps(res, ensure_ascii=False).encode('utf-8'))
                 return

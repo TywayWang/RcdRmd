@@ -14,8 +14,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     trackedTabs: {},
     deletedVideos: [],
     crossBrowserTabs: [],
+    videoHistory: {},
+    localDatasetHistory: {},
     syncServerStatus: 'offline',
     lastSyncTime: null,
+    lastLocalFileSaveTime: null,
+    lastLocalFilePath: '',
     syncServerUrl: 'http://127.0.0.1:32188',
     customBrowserName: '',
     selectedWorkspaceFilter: 'current' // 'current', 'all', or specific windowId/workspace
@@ -52,6 +56,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   const syncServiceStatusPill = document.getElementById('syncServiceStatusPill');
   const syncServerUrlText = document.getElementById('syncServerUrlText');
   const lastSyncTimeText = document.getElementById('lastSyncTimeText');
+  const lastLocalSaveTimeText = document.getElementById('lastLocalSaveTimeText');
+  const localFilePathText = document.getElementById('localFilePathText');
+  const saveLocalFileBtn = document.getElementById('saveLocalFileBtn');
+  const importLocalFileBtn = document.getElementById('importLocalFileBtn');
+  const importLocalFileInput = document.getElementById('importLocalFileInput');
+  const localFileActionStatus = document.getElementById('localFileActionStatus');
   const manualSyncBtn = document.getElementById('manualSyncBtn');
   const browserIdentitySelect = document.getElementById('browserIdentitySelect');
   const saveBrowserNameBtn = document.getElementById('saveBrowserNameBtn');
@@ -116,34 +126,39 @@ document.addEventListener('DOMContentLoaded', async () => {
       appState.windowNames = windowNames;
       appState.currentWorkspaceName = windowNames[currentWin.id] || `工作区 ${currentWin.id}`;
 
-      // 4. Retroactive title repair for UI state
+      // 4. Retroactive title & channel repair for UI state across all local stores & history
       if (Array.isArray(appState.deletedVideos)) {
         let changed = false;
         for (const v of appState.deletedVideos) {
+          const key = v.bvid || '';
           if (!isValidVideoTitle(v.title)) {
-            if (v.bvid && appState.videoHistory && isValidVideoTitle(appState.videoHistory[v.bvid]?.title)) {
-              v.title = appState.videoHistory[v.bvid].title;
+            if (key && appState.videoHistory && isValidVideoTitle(appState.videoHistory[key]?.title)) {
+              v.title = cleanTitle(appState.videoHistory[key].title);
               changed = true;
             }
-            if (!isValidVideoTitle(v.title) && v.bvid && appState.trackedTabs) {
-              const f = Object.values(appState.trackedTabs).find(t => t.bvid === v.bvid && isValidVideoTitle(t.title));
+            if (!isValidVideoTitle(v.title) && key && appState.localDatasetHistory && isValidVideoTitle(appState.localDatasetHistory[key]?.title)) {
+              v.title = cleanTitle(appState.localDatasetHistory[key].title);
+              changed = true;
+            }
+            if (!isValidVideoTitle(v.title) && key && appState.trackedTabs) {
+              const f = Object.values(appState.trackedTabs).find(t => t.bvid === key && isValidVideoTitle(t.title));
               if (f) {
-                v.title = f.title;
+                v.title = cleanTitle(f.title);
                 changed = true;
               }
             }
-            if (!isValidVideoTitle(v.title) && v.bvid && Array.isArray(appState.crossBrowserTabs)) {
-              const fc = appState.crossBrowserTabs.find(t => t.bvid === v.bvid && isValidVideoTitle(t.title));
+            if (!isValidVideoTitle(v.title) && key && Array.isArray(appState.crossBrowserTabs)) {
+              const fc = appState.crossBrowserTabs.find(t => t.bvid === key && isValidVideoTitle(t.title));
               if (fc) {
                 v.title = cleanTitle(fc.title);
                 changed = true;
               }
             }
-            if (!isValidVideoTitle(v.title) && typeof chrome !== 'undefined' && chrome.history && chrome.history.search && v.bvid) {
+            if (!isValidVideoTitle(v.title) && typeof chrome !== 'undefined' && chrome.history && chrome.history.search && key) {
               try {
-                const histItems = await chrome.history.search({ text: v.bvid, maxResults: 10 });
+                const histItems = await chrome.history.search({ text: key, maxResults: 10 });
                 for (const h of (histItems || [])) {
-                  if (h.url && h.url.includes(v.bvid)) {
+                  if (h.url && h.url.includes(key)) {
                     const ct = cleanTitle(h.title);
                     if (isValidVideoTitle(ct)) {
                       v.title = ct;
@@ -155,9 +170,17 @@ document.addEventListener('DOMContentLoaded', async () => {
               } catch (e) {}
             }
           }
-          if ((!v.channel || v.channel === '未知UP主') && v.bvid && appState.videoHistory?.[v.bvid]?.channel) {
-            v.channel = appState.videoHistory[v.bvid].channel;
-            changed = true;
+          if (!v.channel || v.channel === '未知UP主') {
+            const candidateCh =
+              (key && appState.videoHistory?.[key]?.channel) ||
+              (key && appState.localDatasetHistory?.[key]?.channel) ||
+              (key && appState.trackedTabs && Object.values(appState.trackedTabs).find(t => t.bvid === key && t.channel && t.channel !== '未知UP主')?.channel) ||
+              (key && Array.isArray(appState.crossBrowserTabs) && appState.crossBrowserTabs.find(t => t.bvid === key && t.channel && t.channel !== '未知UP主')?.channel) ||
+              '';
+            if (candidateCh && candidateCh !== '未知UP主') {
+              v.channel = candidateCh;
+              changed = true;
+            }
           }
         }
         if (changed) {
@@ -226,6 +249,14 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     syncServerUrlText.textContent = appState.syncServerUrl || 'http://127.0.0.1:32188';
     lastSyncTimeText.textContent = appState.lastSyncTime ? formatTime(appState.lastSyncTime) : '尚未同步';
+    if (lastLocalSaveTimeText) {
+      lastLocalSaveTimeText.textContent = appState.lastLocalFileSaveTime
+        ? formatTime(appState.lastLocalFileSaveTime)
+        : '尚未保存';
+    }
+    if (localFilePathText) {
+      localFilePathText.textContent = appState.lastLocalFilePath || 'Downloads/RcdRmd/rcdrmd-dataset.json';
+    }
 
     // Render lists
     renderDeletedVideos();
@@ -466,14 +497,20 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!isValidVideoTitle(titleText)) {
         if (video.bvid && appState.videoHistory && isValidVideoTitle(appState.videoHistory[video.bvid]?.title)) {
           titleText = appState.videoHistory[video.bvid].title;
+        } else if (video.bvid && appState.localDatasetHistory && isValidVideoTitle(appState.localDatasetHistory[video.bvid]?.title)) {
+          titleText = appState.localDatasetHistory[video.bvid].title;
         } else {
           titleText = '（原视频标题未获取）';
         }
       }
+      const fallbackChannel =
+        (video.bvid && appState.videoHistory?.[video.bvid]?.channel) ||
+        (video.bvid && appState.localDatasetHistory?.[video.bvid]?.channel) ||
+        '';
       const channelText = (video.channel && video.channel !== '未知UP主')
         ? `UP主: ${video.channel}`
-        : (video.bvid && appState.videoHistory && appState.videoHistory[video.bvid]?.channel)
-          ? `UP主: ${appState.videoHistory[video.bvid].channel}`
+        : (fallbackChannel && fallbackChannel !== '未知UP主')
+          ? `UP主: ${fallbackChannel}`
           : 'UP主未知';
       const browserTag = video.browser || '未知浏览器';
       const timeStr = formatTime(video.deletedAt);
@@ -656,6 +693,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     return false;
   }
 
+  // Check if text is a generic Bilibili homepage title or URL rather than a video title
+  function isHomepageOrUrlTitle(text) {
+    if (!text) return false;
+    const t = text.trim();
+    const lower = t.toLowerCase();
+    return (
+      t === '哔哩哔哩' ||
+      lower === 'bilibili' ||
+      t === '哔哩哔哩-bilibili' ||
+      /^哔哩哔哩\s*[（(].*干杯/i.test(t) ||
+      /^(https?:\/\/)?(www\.)?bilibili\.com(\/|$)/i.test(t)
+    );
+  }
+
   // Validate that an extracted title is a genuine video title
   function isValidVideoTitle(title) {
     if (!title) return false;
@@ -666,8 +717,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       t === 'B站页面' ||
       t === 'B站标签页' ||
       t === 'B站首页' ||
-      t.startsWith('哔哩哔哩') ||
-      t.startsWith('bilibili')
+      isHomepageOrUrlTitle(t)
     ) {
       return false;
     }
@@ -743,6 +793,63 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   quickSyncBtn.addEventListener('click', performSync);
   manualSyncBtn.addEventListener('click', performSync);
+
+  // Manual 2-hour local file save
+  if (saveLocalFileBtn) {
+    saveLocalFileBtn.addEventListener('click', async () => {
+      saveLocalFileBtn.disabled = true;
+      saveLocalFileBtn.textContent = '正在保存...';
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'SAVE_LOCAL_DATASET_NOW' });
+        if (localFileActionStatus) {
+          localFileActionStatus.textContent = res && res.success
+            ? `✅ 已保存本地文件 (${res.historyCount || 0} 条视频标题/UP主记录): ${res.path || 'Downloads/RcdRmd/rcdrmd-dataset.json'}`
+            : `⚠️ 保存失败: ${(res && res.error) || '未知错误'}`;
+        }
+        await loadState();
+      } catch (err) {
+        if (localFileActionStatus) {
+          localFileActionStatus.textContent = `⚠️ 保存失败: ${err?.message || err}`;
+        }
+      } finally {
+        saveLocalFileBtn.disabled = false;
+        saveLocalFileBtn.textContent = '立即保存本地文件';
+      }
+    });
+  }
+
+  // Import/Refer to a saved local JSON dataset file to recover deleted video titles & channels
+  if (importLocalFileBtn && importLocalFileInput) {
+    importLocalFileBtn.addEventListener('click', () => {
+      importLocalFileInput.value = '';
+      importLocalFileInput.click();
+    });
+
+    importLocalFileInput.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      importLocalFileBtn.disabled = true;
+      importLocalFileBtn.textContent = '正在读取恢复...';
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        const res = await chrome.runtime.sendMessage({ type: 'IMPORT_LOCAL_DATASET', dataset: parsed });
+        if (localFileActionStatus) {
+          localFileActionStatus.textContent = res && res.success
+            ? `✅ 已导入 ${res.importedCount || 0} 条记录，成功修复 ${res.repairedCount || 0} 项失效视频信息！`
+            : `⚠️ 导入失败: ${(res && res.error) || '文件格式不正确'}`;
+        }
+        await loadState();
+      } catch (err) {
+        if (localFileActionStatus) {
+          localFileActionStatus.textContent = `⚠️ 解析本地文件失败: ${err?.message || err}`;
+        }
+      } finally {
+        importLocalFileBtn.disabled = false;
+        importLocalFileBtn.textContent = '从本地文件恢复标题';
+      }
+    });
+  }
 
   // Clear All Deleted History
   clearAllDeletedBtn.addEventListener('click', async () => {

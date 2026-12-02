@@ -379,7 +379,33 @@ async function runTests() {
       if (!pyRepaired || pyRepaired.title !== '🎯 Python跨端恢复测试视频 (゜-゜)つロ' || pyRepaired.channel !== 'Python测试UP') {
         throw new Error(`Python server failed to repair deleted video: ${JSON.stringify(pyRepaired)}`);
       }
-      console.log('✅ Test 10 Passed: Python sync server enforces auth, handles Unicode under piped stdio, and retroactively repairs metadata.');
+      if (!pyData2.allTrackedHistory || !pyData2.allTrackedHistory['BV1pyCross01']) {
+        throw new Error('Python server response missing allTrackedHistory');
+      }
+      // Subsequent sync omitting channel must NOT overwrite existing channel in allTrackedHistory
+      const pySync3 = await fetch(`http://127.0.0.1:${pyPort}/api/sync`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({
+          browser: 'Google Chrome',
+          windows: { 'Default': 1 },
+          tabs: [{
+            tabId: 10,
+            windowId: 1,
+            workspace: 'Default',
+            bvid: 'BV1pyCross01',
+            title: '🎯 Python跨端恢复测试视频 (゜-゜)つロ',
+            channel: '',
+            url: 'https://www.bilibili.com/video/BV1pyCross01'
+          }],
+          deletedVideos: []
+        })
+      });
+      const pyData3 = await pySync3.json();
+      if (pyData3.allTrackedHistory['BV1pyCross01'].channel !== 'Python测试UP') {
+        throw new Error('Python server clobbered existing channel in allTrackedHistory');
+      }
+      console.log('✅ Test 10 Passed: Python sync server enforces auth, preserves allTrackedHistory channels, handles Unicode under piped stdio, and retroactively repairs metadata.');
     } finally {
       pyProc.kill();
       await sleep(300);
@@ -387,6 +413,38 @@ async function runTests() {
         try { fs.unlinkSync(pyDatasetPath); } catch (e) {}
       }
     }
+
+    // 12. Verify Node.js sync server preserves existing channel in allTrackedHistory and returns it
+    console.log('\n[Test 11] Verifying Node.js server preserves channel in allTrackedHistory & returns allTrackedHistory...');
+    const preserveRes1 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/sync`, {
+      method: 'POST',
+      headers: AUTH_HEADERS,
+      body: JSON.stringify({
+        browser: 'Microsoft Edge',
+        windows: { '工作区 1': 1 },
+        tabs: [{ tabId: 901, windowId: 1, workspace: '工作区 1', bvid: 'BV1nodeKeep01', title: '示例长期保留课程', channel: '示例讲师UP', url: 'https://www.bilibili.com/video/BV1nodeKeep01' }],
+        deletedVideos: []
+      })
+    });
+    const preserveData1 = await preserveRes1.json();
+    if (!preserveData1.allTrackedHistory || preserveData1.allTrackedHistory['BV1nodeKeep01'].channel !== '示例讲师UP') {
+      throw new Error('Node.js /api/sync missing allTrackedHistory channel');
+    }
+    const preserveRes2 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/sync`, {
+      method: 'POST',
+      headers: AUTH_HEADERS,
+      body: JSON.stringify({
+        browser: 'Microsoft Edge',
+        windows: { '工作区 1': 1 },
+        tabs: [{ tabId: 901, windowId: 1, workspace: '工作区 1', bvid: 'BV1nodeKeep01', title: '示例长期保留课程', channel: '', url: 'https://www.bilibili.com/video/BV1nodeKeep01' }],
+        deletedVideos: []
+      })
+    });
+    const preserveData2 = await preserveRes2.json();
+    if (preserveData2.allTrackedHistory['BV1nodeKeep01'].channel !== '示例讲师UP') {
+      throw new Error('Node.js server clobbered existing channel in allTrackedHistory');
+    }
+    console.log('✅ Test 11 Passed: Node.js server preserves existing channels and returns allTrackedHistory.');
 
     console.log('\n========================================');
     console.log('🎉 ALL MULTI-WORKSPACE TESTS PASSED! 🎉');
