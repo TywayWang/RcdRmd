@@ -24,7 +24,6 @@
     "storage",
     "alarms",
     "history",
-    "downloads",
     "unlimitedStorage"
   ],
   "host_permissions": [

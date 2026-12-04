@@ -166,6 +166,85 @@ function saveDataset(data) {
 
 let dataset = loadDataset();
 
+function mergeHistoryEntry(videoKey, item, fallbackBrowser) {
+  if (!videoKey || !item) return;
+  const url = item.url || '';
+  const bvid = item.bvid || extractBvid(url);
+  const validTitle = isValidVideoTitle(item.title) ? cleanTitle(item.title) : '';
+  const validChannel = isValidChannel(item.channel) ? item.channel.trim() : '';
+  if (!validTitle && !validChannel) return;
+
+  if (!dataset.allTrackedHistory) dataset.allTrackedHistory = {};
+  const existing = dataset.allTrackedHistory[videoKey] || {};
+  dataset.allTrackedHistory[videoKey] = {
+    bvid: bvid || existing.bvid || '',
+    videoKey,
+    title: validTitle || (isValidVideoTitle(existing.title) ? cleanTitle(existing.title) : ''),
+    channel: validChannel || (isValidChannel(existing.channel) ? existing.channel.trim() : ''),
+    url: url || existing.url || '',
+    browser: item.browser || fallbackBrowser || existing.browser || '',
+    workspace: item.workspace || existing.workspace || '',
+    lastSeen: item.lastSeen || new Date().toISOString()
+  };
+}
+
+function mergeDeletedVideosList(incomingDeleted, fallbackBrowser) {
+  if (!dataset.deletedVideos) dataset.deletedVideos = [];
+  (incomingDeleted || []).forEach(delItem => {
+    const r = (delItem.reason || '').toLowerCase();
+    if (r.includes('http 412') || r.includes('http 403') || r.includes('http 429') || r.includes('http 5')) {
+      return;
+    }
+
+    const histMatch = lookupFromDatasetHistory(dataset, delItem);
+    if (!isValidVideoTitle(delItem.title) && histMatch.title) {
+      delItem.title = histMatch.title;
+    }
+    if (!isValidChannel(delItem.channel) && histMatch.channel) {
+      delItem.channel = histMatch.channel;
+    }
+
+    const matchIdx = dataset.deletedVideos.findIndex(v =>
+      (v.bvid && delItem.bvid && v.bvid === delItem.bvid) ||
+      (v.id && delItem.id && v.id === delItem.id)
+    );
+
+    if (matchIdx === -1) {
+      dataset.deletedVideos.unshift({
+        ...delItem,
+        recordedByServerAt: delItem.recordedByServerAt || new Date().toISOString()
+      });
+      console.log(`[Sync Server] ⚠️ Registered DELETED video from ${fallbackBrowser || delItem.browser || 'Unknown'}: "${delItem.title}" (${delItem.channel})`);
+    } else {
+      const target = dataset.deletedVideos[matchIdx];
+      if (isValidVideoTitle(delItem.title)) {
+        target.title = cleanTitle(delItem.title);
+      } else if (!isValidVideoTitle(target.title) && histMatch.title) {
+        target.title = histMatch.title;
+      }
+      if (isValidChannel(delItem.channel)) {
+        target.channel = delItem.channel.trim();
+      } else if (!isValidChannel(target.channel) && histMatch.channel) {
+        target.channel = histMatch.channel;
+      }
+    }
+  });
+
+  dataset.deletedVideos = dataset.deletedVideos
+    .filter(v => {
+      const r = (v.reason || '').toLowerCase();
+      return !r.includes('http 412') && !r.includes('http 403') && !r.includes('http 429') && !r.includes('http 5');
+    })
+    .map(v => {
+      if (!isValidVideoTitle(v.title) || !isValidChannel(v.channel)) {
+        const histMatch = lookupFromDatasetHistory(dataset, v);
+        if (!isValidVideoTitle(v.title) && histMatch.title) v.title = histMatch.title;
+        if (!isValidChannel(v.channel) && histMatch.channel) v.channel = histMatch.channel;
+      }
+      return v;
+    });
+}
+
 function setCorsHeaders(req, res) {
   // Only reflect the origin when the caller presents a valid token.
   // The extension talks to this server via its `host_permissions`, so it
@@ -254,83 +333,14 @@ const server = http.createServer((req, res) => {
         };
 
         // 2. Merge tracked video titles & channels in history without clobbering existing fields
-        if (!dataset.allTrackedHistory) dataset.allTrackedHistory = {};
         incomingTabs.forEach(t => {
           const bvid = t.bvid || extractBvid(t.url);
           const videoKey = bvid || extractVideoKey(t.url);
-          if (!videoKey) return;
-          const validTitle = isValidVideoTitle(t.title) ? cleanTitle(t.title) : '';
-          const validChannel = isValidChannel(t.channel) ? t.channel.trim() : '';
-          if (!validTitle && !validChannel) return;
-
-          const existing = dataset.allTrackedHistory[videoKey] || {};
-          dataset.allTrackedHistory[videoKey] = {
-            bvid: bvid || existing.bvid || '',
-            videoKey,
-            title: validTitle || (isValidVideoTitle(existing.title) ? cleanTitle(existing.title) : ''),
-            channel: validChannel || (isValidChannel(existing.channel) ? existing.channel.trim() : ''),
-            url: t.url || existing.url || '',
-            browser: browserName,
-            workspace: t.workspace || existing.workspace || '',
-            lastSeen: new Date().toISOString()
-          };
+          mergeHistoryEntry(videoKey, t, browserName);
         });
 
         // 3. Merge deleted videos (ignoring any legacy false HTTP 412 / network errors)
-        if (!dataset.deletedVideos) dataset.deletedVideos = [];
-        incomingDeleted.forEach(delItem => {
-          const r = (delItem.reason || '').toLowerCase();
-          if (r.includes('http 412') || r.includes('http 403') || r.includes('http 429') || r.includes('http 5')) {
-            return;
-          }
-
-          const histMatch = lookupFromDatasetHistory(dataset, delItem);
-          if (!isValidVideoTitle(delItem.title) && histMatch.title) {
-            delItem.title = histMatch.title;
-          }
-          if (!isValidChannel(delItem.channel) && histMatch.channel) {
-            delItem.channel = histMatch.channel;
-          }
-
-          const matchIdx = dataset.deletedVideos.findIndex(v =>
-            (v.bvid && delItem.bvid && v.bvid === delItem.bvid) ||
-            (v.id && delItem.id && v.id === delItem.id)
-          );
-
-          if (matchIdx === -1) {
-            dataset.deletedVideos.unshift({
-              ...delItem,
-              recordedByServerAt: new Date().toISOString()
-            });
-            console.log(`[Sync Server] ⚠️ Registered DELETED video from ${browserName}: "${delItem.title}" (${delItem.channel})`);
-          } else {
-            const target = dataset.deletedVideos[matchIdx];
-            if (isValidVideoTitle(delItem.title)) {
-              target.title = cleanTitle(delItem.title);
-            } else if (!isValidVideoTitle(target.title) && histMatch.title) {
-              target.title = histMatch.title;
-            }
-            if (isValidChannel(delItem.channel)) {
-              target.channel = delItem.channel.trim();
-            } else if (!isValidChannel(target.channel) && histMatch.channel) {
-              target.channel = histMatch.channel;
-            }
-          }
-        });
-
-        dataset.deletedVideos = dataset.deletedVideos
-          .filter(v => {
-            const r = (v.reason || '').toLowerCase();
-            return !r.includes('http 412') && !r.includes('http 403') && !r.includes('http 429') && !r.includes('http 5');
-          })
-          .map(v => {
-            if (!isValidVideoTitle(v.title) || !isValidChannel(v.channel)) {
-              const histMatch = lookupFromDatasetHistory(dataset, v);
-              if (!isValidVideoTitle(v.title) && histMatch.title) v.title = histMatch.title;
-              if (!isValidChannel(v.channel) && histMatch.channel) v.channel = histMatch.channel;
-            }
-            return v;
-          });
+        mergeDeletedVideosList(incomingDeleted, browserName);
 
         saveDataset(dataset);
 
@@ -356,6 +366,64 @@ const server = http.createServer((req, res) => {
         }));
       } catch (err) {
         console.error('[Sync Server] Error processing sync request:', err);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+    return;
+  }
+
+  // Route: POST /api/dataset (persist full dataset snapshot directly to sync-server dataset file)
+  if (req.method === 'POST' && url.pathname === '/api/dataset') {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 20 * 1024 * 1024) {
+        req.destroy();
+      }
+    });
+
+    req.on('end', () => {
+      try {
+        const payload = JSON.parse(body || '{}');
+        if (payload.browsers && typeof payload.browsers === 'object') {
+          if (!dataset.browsers) dataset.browsers = {};
+          for (const [bName, bData] of Object.entries(payload.browsers)) {
+            if (!bData || typeof bData !== 'object') continue;
+            dataset.browsers[bName] = {
+              name: bData.name || bName,
+              lastHeartbeat: bData.lastHeartbeat || new Date().toISOString(),
+              windows: bData.windows || {},
+              tabs: Array.isArray(bData.tabs) ? bData.tabs : []
+            };
+          }
+        }
+
+        if (payload.allTrackedHistory && typeof payload.allTrackedHistory === 'object') {
+          for (const [k, rec] of Object.entries(payload.allTrackedHistory)) {
+            const bvid = (rec && rec.bvid) || extractBvid(rec && rec.url);
+            const videoKey = bvid || (rec && rec.videoKey) || extractVideoKey(rec && rec.url) || k;
+            mergeHistoryEntry(videoKey, rec, rec && rec.browser);
+          }
+        }
+
+        if (Array.isArray(payload.deletedVideos)) {
+          mergeDeletedVideosList(payload.deletedVideos, '');
+        }
+
+        saveDataset(dataset);
+
+        const datasetFileName = path.basename(DATASET_FILE);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          datasetFile: datasetFileName,
+          datasetPath: `sync-server/${datasetFileName}`,
+          updatedAt: dataset.updatedAt,
+          totalTrackedHistory: Object.keys(dataset.allTrackedHistory || {}).length
+        }));
+      } catch (err) {
+        console.error('[Sync Server] Error saving dataset snapshot:', err);
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));
       }

@@ -175,6 +175,85 @@ def lookup_from_dataset_history(data_obj, item):
     return title, channel
 
 
+def merge_history_entry(video_key, item, fallback_browser=""):
+    if not video_key or not isinstance(item, dict):
+        return
+    t_url = item.get("url") or ""
+    bvid = item.get("bvid") or extract_bvid(t_url)
+    valid_title = clean_title(item.get("title")) if is_valid_video_title(item.get("title")) else ""
+    valid_channel = item.get("channel").strip() if is_valid_channel(item.get("channel")) else ""
+    if not valid_title and not valid_channel:
+        return
+
+    if "allTrackedHistory" not in dataset:
+        dataset["allTrackedHistory"] = {}
+    existing = dataset["allTrackedHistory"].get(video_key, {})
+    dataset["allTrackedHistory"][video_key] = {
+        "bvid": bvid or existing.get("bvid", ""),
+        "videoKey": video_key,
+        "title": valid_title or (clean_title(existing.get("title")) if is_valid_video_title(existing.get("title")) else ""),
+        "channel": valid_channel or (existing.get("channel").strip() if is_valid_channel(existing.get("channel")) else ""),
+        "url": t_url or existing.get("url", ""),
+        "browser": item.get("browser") or fallback_browser or existing.get("browser", ""),
+        "workspace": item.get("workspace") or existing.get("workspace", ""),
+        "lastSeen": item.get("lastSeen") or (datetime.utcnow().isoformat() + "Z")
+    }
+
+
+def merge_deleted_videos(incoming_deleted, fallback_browser=""):
+    if "deletedVideos" not in dataset:
+        dataset["deletedVideos"] = []
+    for del_item in (incoming_deleted or []):
+        r = (del_item.get("reason") or "").lower()
+        if "http 412" in r or "http 403" in r or "http 429" in r or "http 5" in r:
+            continue
+        bvid = del_item.get("bvid")
+        item_id = del_item.get("id")
+        hist_title, hist_channel = lookup_from_dataset_history(dataset, del_item)
+
+        if not is_valid_video_title(del_item.get("title")) and hist_title:
+            del_item["title"] = hist_title
+
+        if not is_valid_channel(del_item.get("channel")) and hist_channel:
+            del_item["channel"] = hist_channel
+
+        match_idx = -1
+        for idx, v in enumerate(dataset["deletedVideos"]):
+            if (bvid and v.get("bvid") == bvid) or (item_id and v.get("id") == item_id):
+                match_idx = idx
+                break
+
+        if match_idx == -1:
+            del_item_copy = dict(del_item)
+            del_item_copy["recordedByServerAt"] = del_item_copy.get("recordedByServerAt") or (datetime.utcnow().isoformat() + "Z")
+            dataset["deletedVideos"].insert(0, del_item_copy)
+            print(f"[Sync Server] [!] Registered DELETED video from {fallback_browser or del_item.get('browser', 'Unknown')}: {del_item.get('title')}")
+        else:
+            target = dataset["deletedVideos"][match_idx]
+            if is_valid_video_title(del_item.get("title")):
+                target["title"] = clean_title(del_item["title"])
+            elif not is_valid_video_title(target.get("title")) and hist_title:
+                target["title"] = hist_title
+            if is_valid_channel(del_item.get("channel")):
+                target["channel"] = del_item["channel"].strip()
+            elif not is_valid_channel(target.get("channel")) and hist_channel:
+                target["channel"] = hist_channel
+
+    cleaned_deleted = []
+    for v in dataset["deletedVideos"]:
+        r = (v.get("reason") or "").lower()
+        if "http 412" in r or "http 403" in r or "http 429" in r or "http 5" in r:
+            continue
+        if not is_valid_video_title(v.get("title")) or not is_valid_channel(v.get("channel")):
+            ht, hc = lookup_from_dataset_history(dataset, v)
+            if not is_valid_video_title(v.get("title")) and ht:
+                v["title"] = ht
+            if not is_valid_channel(v.get("channel")) and hc:
+                v["channel"] = hc
+        cleaned_deleted.append(v)
+    dataset["deletedVideos"] = cleaned_deleted
+
+
 class SyncHandler(BaseHTTPRequestHandler):
     def _is_valid_token(self):
         return self.headers.get('X-RcdRmd-Token') == SYNC_TOKEN
@@ -263,83 +342,13 @@ class SyncHandler(BaseHTTPRequestHandler):
                     "tabs": incoming_tabs
                 }
 
-                if "allTrackedHistory" not in dataset:
-                    dataset["allTrackedHistory"] = {}
                 for t in incoming_tabs:
                     t_url = t.get("url") or ""
                     bvid = t.get("bvid") or extract_bvid(t_url)
                     video_key = bvid or extract_video_key(t_url)
-                    if not video_key:
-                        continue
-                    valid_title = clean_title(t.get("title")) if is_valid_video_title(t.get("title")) else ""
-                    valid_channel = t.get("channel").strip() if is_valid_channel(t.get("channel")) else ""
-                    if not valid_title and not valid_channel:
-                        continue
+                    merge_history_entry(video_key, t, browser_name)
 
-                    existing = dataset["allTrackedHistory"].get(video_key, {})
-                    dataset["allTrackedHistory"][video_key] = {
-                        "bvid": bvid or existing.get("bvid", ""),
-                        "videoKey": video_key,
-                        "title": valid_title or (clean_title(existing.get("title")) if is_valid_video_title(existing.get("title")) else ""),
-                        "channel": valid_channel or (existing.get("channel").strip() if is_valid_channel(existing.get("channel")) else ""),
-                        "url": t_url or existing.get("url", ""),
-                        "browser": browser_name,
-                        "workspace": t.get("workspace") or existing.get("workspace", ""),
-                        "lastSeen": datetime.utcnow().isoformat() + "Z"
-                    }
-
-                if "deletedVideos" not in dataset:
-                    dataset["deletedVideos"] = []
-                for del_item in incoming_deleted:
-                    r = (del_item.get("reason") or "").lower()
-                    if "http 412" in r or "http 403" in r or "http 429" in r or "http 5" in r:
-                        continue
-                    bvid = del_item.get("bvid")
-                    item_id = del_item.get("id")
-                    hist_title, hist_channel = lookup_from_dataset_history(dataset, del_item)
-
-                    if not is_valid_video_title(del_item.get("title")) and hist_title:
-                        del_item["title"] = hist_title
-
-                    if not is_valid_channel(del_item.get("channel")) and hist_channel:
-                        del_item["channel"] = hist_channel
-
-                    match_idx = -1
-                    for idx, v in enumerate(dataset["deletedVideos"]):
-                        if (bvid and v.get("bvid") == bvid) or (item_id and v.get("id") == item_id):
-                            match_idx = idx
-                            break
-
-                    if match_idx == -1:
-                        del_item_copy = dict(del_item)
-                        del_item_copy["recordedByServerAt"] = datetime.utcnow().isoformat() + "Z"
-                        dataset["deletedVideos"].insert(0, del_item_copy)
-                        print(f"[Sync Server] [!] Registered DELETED video from {browser_name}: {del_item.get('title')}")
-                    else:
-                        target = dataset["deletedVideos"][match_idx]
-                        if is_valid_video_title(del_item.get("title")):
-                            target["title"] = clean_title(del_item["title"])
-                        elif not is_valid_video_title(target.get("title")) and hist_title:
-                            target["title"] = hist_title
-                        if is_valid_channel(del_item.get("channel")):
-                            target["channel"] = del_item["channel"].strip()
-                        elif not is_valid_channel(target.get("channel")) and hist_channel:
-                            target["channel"] = hist_channel
-
-                cleaned_deleted = []
-                for v in dataset["deletedVideos"]:
-                    r = (v.get("reason") or "").lower()
-                    if "http 412" in r or "http 403" in r or "http 429" in r or "http 5" in r:
-                        continue
-                    if not is_valid_video_title(v.get("title")) or not is_valid_channel(v.get("channel")):
-                        ht, hc = lookup_from_dataset_history(dataset, v)
-                        if not is_valid_video_title(v.get("title")) and ht:
-                            v["title"] = ht
-                        if not is_valid_channel(v.get("channel")) and hc:
-                            v["channel"] = hc
-                    cleaned_deleted.append(v)
-                dataset["deletedVideos"] = cleaned_deleted
-
+                merge_deleted_videos(incoming_deleted, browser_name)
                 save_dataset(dataset)
 
                 all_tabs = []
@@ -364,6 +373,60 @@ class SyncHandler(BaseHTTPRequestHandler):
                 return
             except Exception as e:
                 print(f"[Sync Server] Sync error: {e}")
+                self.send_response(400)
+                self._set_cors()
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
+                return
+
+        if parsed.path == '/api/dataset':
+            length = int(self.headers.get('Content-Length', 0))
+            body_bytes = self.rfile.read(length)
+            try:
+                payload = json.loads(body_bytes.decode('utf-8'))
+                if isinstance(payload.get("browsers"), dict):
+                    if "browsers" not in dataset:
+                        dataset["browsers"] = {}
+                    for b_name, b_data in payload["browsers"].items():
+                        if not isinstance(b_data, dict):
+                            continue
+                        dataset["browsers"][b_name] = {
+                            "name": b_data.get("name") or b_name,
+                            "lastHeartbeat": b_data.get("lastHeartbeat") or (datetime.utcnow().isoformat() + "Z"),
+                            "windows": b_data.get("windows") or {},
+                            "tabs": b_data.get("tabs") if isinstance(b_data.get("tabs"), list) else []
+                        }
+
+                if isinstance(payload.get("allTrackedHistory"), dict):
+                    for k, rec in payload["allTrackedHistory"].items():
+                        if not isinstance(rec, dict):
+                            continue
+                        bvid = rec.get("bvid") or extract_bvid(rec.get("url") or "")
+                        video_key = bvid or rec.get("videoKey") or extract_video_key(rec.get("url") or "") or k
+                        merge_history_entry(video_key, rec, rec.get("browser", ""))
+
+                if isinstance(payload.get("deletedVideos"), list):
+                    merge_deleted_videos(payload["deletedVideos"], "")
+
+                save_dataset(dataset)
+
+                dataset_file_name = os.path.basename(DATASET_FILE)
+                self.send_response(200)
+                self._set_cors()
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                res = {
+                    "success": True,
+                    "datasetFile": dataset_file_name,
+                    "datasetPath": f"sync-server/{dataset_file_name}",
+                    "updatedAt": dataset.get("updatedAt"),
+                    "totalTrackedHistory": len(dataset.get("allTrackedHistory", {}))
+                }
+                self.wfile.write(json.dumps(res, ensure_ascii=False).encode('utf-8'))
+                return
+            except Exception as e:
+                print(f"[Sync Server] Dataset save error: {e}")
                 self.send_response(400)
                 self._set_cors()
                 self.send_header('Content-Type', 'application/json')

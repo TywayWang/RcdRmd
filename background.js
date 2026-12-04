@@ -12,7 +12,7 @@ const SYNC_INTERVAL_MINUTES = 30;
 const LOCAL_SAVE_ALARM_NAME = 'rcdrmd-2hour-local-save';
 const LOCAL_SAVE_INTERVAL_MINUTES = 120;
 const LOCAL_SAVE_INTERVAL_MS = LOCAL_SAVE_INTERVAL_MINUTES * 60 * 1000;
-const LOCAL_BACKUP_FILENAME = 'RcdRmd/rcdrmd-dataset.json';
+const CODEBASE_DATASET_PATH = 'sync-server/rcdrmd-dataset.json';
 const OPFS_DATASET_FILENAME = 'rcdrmd-dataset.json';
 
 // Detect browser identity (Edge, Chrome Canary, or Chrome)
@@ -290,21 +290,6 @@ async function writeLocalDatasetToOpfs(dataset) {
     console.warn('[RcdRmd] Unable to write OPFS dataset file:', err?.message || err);
     return false;
   }
-}
-
-// Encode dataset JSON to a UTF-8 safe data URL for chrome.downloads in MV3 Service Workers
-function jsonToDataUrl(obj) {
-  const jsonStr = JSON.stringify(obj, null, 2);
-  if (typeof TextEncoder !== 'undefined' && typeof btoa === 'function') {
-    const bytes = new TextEncoder().encode(jsonStr);
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-    }
-    return `data:application/json;base64,${btoa(binary)}`;
-  }
-  return `data:application/json;charset=utf-8,${encodeURIComponent(jsonStr)}`;
 }
 
 // Load cumulative history & tab records from local dataset files (OPFS + storage + optional sync server)
@@ -642,7 +627,7 @@ async function updateBadgeAndIcon() {
 }
 
 
-// Build consolidated dataset snapshot for local file storage (OPFS + Downloads + Sync Hub)
+// Build consolidated dataset snapshot for local storage (OPFS + codebase Sync Hub)
 async function buildLocalDatasetSnapshot(contextOverrides = {}) {
   const stored = await chrome.storage.local.get([
     'trackedTabs',
@@ -742,7 +727,7 @@ async function buildLocalDatasetSnapshot(contextOverrides = {}) {
   };
 }
 
-// Persist local dataset file to OPFS, chrome.storage.local, and Downloads (2-hour local backup)
+// Persist local dataset to OPFS, chrome.storage.local, and codebase sync-server/rcdrmd-dataset.json (never via chrome.downloads)
 async function saveLocalDatasetFile(triggerReason = '2hour-alarm', contextOverrides = {}) {
   try {
     const { dataset, mergedVideoHistory, allTrackedHistory } = await buildLocalDatasetSnapshot(contextOverrides);
@@ -754,67 +739,48 @@ async function saveLocalDatasetFile(triggerReason = '2hour-alarm', contextOverri
       localDatasetHistory: allTrackedHistory,
       videoHistory: mergedVideoHistory,
       lastLocalFileSaveTime: savedAt,
-      lastLocalSaveReason: triggerReason
+      lastLocalSaveReason: triggerReason,
+      lastLocalFilePath: CODEBASE_DATASET_PATH,
+      lastLocalSaveStatus: 'opfs-only'
     };
 
-    if (typeof chrome !== 'undefined' && chrome.downloads && typeof chrome.downloads.download === 'function') {
-      const { lastLocalSaveDownloadId = null } = await chrome.storage.local.get('lastLocalSaveDownloadId');
-      const dataUrl = jsonToDataUrl(dataset);
-      const downloadId = await new Promise((resolve) => {
-        try {
-          chrome.downloads.download(
-            {
-              url: dataUrl,
-              filename: LOCAL_BACKUP_FILENAME,
-              conflictAction: 'overwrite',
-              saveAs: false
-            },
-            (id) => {
-              if (chrome.runtime && chrome.runtime.lastError) {
-                console.warn('[RcdRmd] Local file download warning:', chrome.runtime.lastError.message);
-                return resolve(null);
-              }
-              resolve(typeof id === 'number' ? id : null);
-            }
-          );
-        } catch (err) {
-          console.warn('[RcdRmd] Local file download failed:', err?.message || err);
-          resolve(null);
+    const { syncServerUrl = SYNC_SERVER_DEFAULT_URL } = await chrome.storage.local.get('syncServerUrl');
+    if (typeof fetch === 'function') {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        const resp = await fetch(`${syncServerUrl}/api/dataset`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-RcdRmd-Token': SYNC_TOKEN
+          },
+          body: JSON.stringify(dataset),
+          signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        if (resp.ok) {
+          const result = await resp.json();
+          storagePatch.lastLocalFilePath = (result && result.datasetPath) || CODEBASE_DATASET_PATH;
+          storagePatch.lastLocalSaveStatus = 'saved';
         }
-      });
-
-      if (downloadId !== null) {
-        storagePatch.lastLocalSaveDownloadId = downloadId;
-        storagePatch.lastLocalSaveStatus = 'saved';
-
-        // Erase only previous history entry (never removeFile) to avoid clutter in download history
-        if (lastLocalSaveDownloadId && lastLocalSaveDownloadId !== downloadId && typeof chrome.downloads.erase === 'function') {
-          try {
-            chrome.downloads.erase({ id: lastLocalSaveDownloadId }, () => {});
-          } catch (e) {}
-        }
-
-        // Resolve absolute path on disk if immediately available
-        if (typeof chrome.downloads.search === 'function') {
-          try {
-            const found = await new Promise((resolve) => {
-              chrome.downloads.search({ id: downloadId }, (items) => resolve(items || []));
-            });
-            if (found[0] && found[0].filename) {
-              storagePatch.lastLocalFilePath = found[0].filename;
-            }
-          } catch (e) {}
-        }
+      } catch (err) {
+        // Sync server offline; OPFS and chrome.storage.local still hold the full snapshot
       }
     }
 
+    if (storagePatch.lastLocalSaveStatus !== 'saved') {
+      storagePatch.lastLocalFilePath = `${CODEBASE_DATASET_PATH} (OPFS 已保存，未连接同步服务)`;
+    }
+
     await chrome.storage.local.set(storagePatch);
-    console.log(`[RcdRmd] Saved local dataset file (${triggerReason}): ${Object.keys(allTrackedHistory).length} history records.`);
+    console.log(`[RcdRmd] Saved local dataset (${triggerReason}, ${storagePatch.lastLocalSaveStatus}): ${Object.keys(allTrackedHistory).length} history records.`);
     return {
       success: true,
       savedAt,
       historyCount: Object.keys(allTrackedHistory).length,
-      path: storagePatch.lastLocalFilePath || LOCAL_BACKUP_FILENAME
+      path: storagePatch.lastLocalFilePath,
+      status: storagePatch.lastLocalSaveStatus
     };
   } catch (err) {
     console.error('[RcdRmd] Error saving local dataset file:', err);
@@ -1552,26 +1518,6 @@ async function runCheckAllTabsHealth(triggerReason = 'periodic') {
       });
     }
   }
-}
-
-// Track download completion for local dataset backups to record exact filesystem path
-if (typeof chrome !== 'undefined' && chrome.downloads && chrome.downloads.onChanged) {
-  chrome.downloads.onChanged.addListener(async (delta) => {
-    if (!delta || !delta.state || delta.state.current !== 'complete') return;
-    try {
-      const { lastLocalSaveDownloadId = null } = await chrome.storage.local.get('lastLocalSaveDownloadId');
-      if (delta.id === lastLocalSaveDownloadId && typeof chrome.downloads.search === 'function') {
-        chrome.downloads.search({ id: delta.id }, async (items) => {
-          if (items && items[0] && items[0].filename) {
-            await chrome.storage.local.set({
-              lastLocalFilePath: items[0].filename,
-              lastLocalSaveStatus: 'saved'
-            });
-          }
-        });
-      }
-    } catch (e) {}
-  });
 }
 
 // Initialize extension on install / startup

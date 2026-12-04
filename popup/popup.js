@@ -255,7 +255,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         : '尚未保存';
     }
     if (localFilePathText) {
-      localFilePathText.textContent = appState.lastLocalFilePath || 'Downloads/RcdRmd/rcdrmd-dataset.json';
+      localFilePathText.textContent = appState.lastLocalFilePath || 'sync-server/rcdrmd-dataset.json';
     }
 
     // Render lists
@@ -803,7 +803,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const res = await chrome.runtime.sendMessage({ type: 'SAVE_LOCAL_DATASET_NOW' });
         if (localFileActionStatus) {
           localFileActionStatus.textContent = res && res.success
-            ? `✅ 已保存本地文件 (${res.historyCount || 0} 条视频标题/UP主记录): ${res.path || 'Downloads/RcdRmd/rcdrmd-dataset.json'}`
+            ? `✅ 已保存本地数据集 (${res.historyCount || 0} 条视频标题/UP主记录): ${res.path || 'sync-server/rcdrmd-dataset.json'}`
             : `⚠️ 保存失败: ${(res && res.error) || '未知错误'}`;
         }
         await loadState();

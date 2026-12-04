@@ -405,7 +405,42 @@ async function runTests() {
       if (pyData3.allTrackedHistory['BV1pyCross01'].channel !== 'Python测试UP') {
         throw new Error('Python server clobbered existing channel in allTrackedHistory');
       }
-      console.log('✅ Test 10 Passed: Python sync server enforces auth, preserves allTrackedHistory channels, handles Unicode under piped stdio, and retroactively repairs metadata.');
+
+      // Verify Python server POST /api/dataset enforces auth and writes snapshot
+      const pyDsUnauth = await fetch(`http://127.0.0.1:${pyPort}/api/dataset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allTrackedHistory: {} })
+      });
+      if (pyDsUnauth.status !== 401) {
+        throw new Error(`Python POST /api/dataset expected 401 without token, got ${pyDsUnauth.status}`);
+      }
+      const pyDsRes = await fetch(`http://127.0.0.1:${pyPort}/api/dataset`, {
+        method: 'POST',
+        headers: AUTH_HEADERS,
+        body: JSON.stringify({
+          allTrackedHistory: {
+            'BV1pyDs01': {
+              bvid: 'BV1pyDs01',
+              videoKey: 'BV1pyDs01',
+              title: 'Python数据集直存测试视频',
+              channel: 'Python示例UP',
+              url: 'https://www.bilibili.com/video/BV1pyDs01',
+              browser: 'Google Chrome',
+              workspace: 'Default'
+            }
+          }
+        })
+      });
+      const pyDsData = await pyDsRes.json();
+      if (!pyDsRes.ok || !pyDsData.success || pyDsData.datasetPath !== 'sync-server/rcdrmd-py-test.dataset.json') {
+        throw new Error(`Unexpected Python /api/dataset response: ${JSON.stringify(pyDsData)}`);
+      }
+      const pyDiskAfter = JSON.parse(fs.readFileSync(pyDatasetPath, 'utf-8'));
+      if (!pyDiskAfter.allTrackedHistory['BV1pyDs01'] || pyDiskAfter.allTrackedHistory['BV1pyDs01'].title !== 'Python数据集直存测试视频') {
+        throw new Error('Python POST /api/dataset did not persist BV1pyDs01');
+      }
+      console.log('✅ Test 10 Passed: Python sync server enforces auth, preserves allTrackedHistory channels, handles Unicode under piped stdio, persists /api/dataset, and retroactively repairs metadata.');
     } finally {
       pyProc.kill();
       await sleep(300);
@@ -445,6 +480,43 @@ async function runTests() {
       throw new Error('Node.js server clobbered existing channel in allTrackedHistory');
     }
     console.log('✅ Test 11 Passed: Node.js server preserves existing channels and returns allTrackedHistory.');
+
+    // 13. Verify Node.js POST /api/dataset enforces auth and persists snapshot directly into sync-server dataset file
+    console.log('\n[Test 12] Verifying Node.js POST /api/dataset auth & persistence...');
+    const dsUnauthRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/dataset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allTrackedHistory: {} })
+    });
+    if (dsUnauthRes.status !== 401) {
+      throw new Error(`Expected 401 on POST /api/dataset without token, got ${dsUnauthRes.status}`);
+    }
+    const dsPostRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/dataset`, {
+      method: 'POST',
+      headers: AUTH_HEADERS,
+      body: JSON.stringify({
+        allTrackedHistory: {
+          'BV1nodeDs01': {
+            bvid: 'BV1nodeDs01',
+            videoKey: 'BV1nodeDs01',
+            title: '代码目录直存示例视频',
+            channel: '示例UP主',
+            url: 'https://www.bilibili.com/video/BV1nodeDs01',
+            browser: 'Microsoft Edge',
+            workspace: '工作区 1'
+          }
+        }
+      })
+    });
+    const dsPostData = await dsPostRes.json();
+    if (!dsPostRes.ok || !dsPostData.success || dsPostData.datasetPath !== 'sync-server/rcdrmd-test.dataset.json') {
+      throw new Error(`Unexpected Node.js /api/dataset response: ${JSON.stringify(dsPostData)}`);
+    }
+    const diskAfterPost = JSON.parse(fs.readFileSync(DATASET_PATH, 'utf-8'));
+    if (!diskAfterPost.allTrackedHistory['BV1nodeDs01'] || diskAfterPost.allTrackedHistory['BV1nodeDs01'].title !== '代码目录直存示例视频') {
+      throw new Error('Node.js POST /api/dataset did not persist BV1nodeDs01');
+    }
+    console.log('✅ Test 12 Passed: Node.js POST /api/dataset enforces token auth and persists snapshot to sync-server dataset.');
 
     console.log('\n========================================');
     console.log('🎉 ALL MULTI-WORKSPACE TESTS PASSED! 🎉');

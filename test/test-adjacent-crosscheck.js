@@ -799,22 +799,41 @@ console.log('=== Running Adjacent Dataset Cross-Check Test Suite ===');
       );
     });
 
-    await h.listeners.onAlarm[0]({ name: 'rcdrmd-2hour-local-save' });
-    assert.ok(h.downloadCalls.length >= 1);
-    const lastDl = h.downloadCalls[h.downloadCalls.length - 1];
-    assert.strictEqual(lastDl.filename, 'RcdRmd/rcdrmd-dataset.json');
-    assert.strictEqual(lastDl.conflictAction, 'overwrite');
-    assert.strictEqual(lastDl.saveAs, false);
+    // Mock fetch to capture POST /api/dataset with required X-RcdRmd-Token header
+    let postedDataset = null;
+    let postedToken = '';
+    h.sandbox.fetch = async (url, opts) => {
+      if (String(url).endsWith('/api/dataset') && opts && opts.method === 'POST') {
+        postedToken = opts.headers && opts.headers['X-RcdRmd-Token'];
+        postedDataset = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            datasetFile: 'rcdrmd-dataset.json',
+            datasetPath: 'sync-server/rcdrmd-dataset.json'
+          })
+        };
+      }
+      return { ok: false, status: 503, json: async () => ({}) };
+    };
 
-    const writtenJson = JSON.parse(Buffer.from(lastDl.url.replace(/^data:application\/json;base64,/, ''), 'base64').toString('utf-8'));
+    await h.listeners.onAlarm[0]({ name: 'rcdrmd-2hour-local-save' });
+    assert.strictEqual(h.downloadCalls.length, 0, '2-hour alarm must NOT call chrome.downloads.download');
+    assert.ok(postedDataset, '2-hour alarm must POST dataset snapshot to /api/dataset');
+    assert.strictEqual(postedToken, 'rcdrmd-local-sync-token');
+    assert.strictEqual(h.storageData.lastLocalSaveStatus, 'saved');
+    assert.strictEqual(h.storageData.lastLocalFilePath, 'sync-server/rcdrmd-dataset.json');
+
     const opfsJson = JSON.parse(h.opfsFiles['rcdrmd-dataset.json']);
-    assert.strictEqual(writtenJson.allTrackedHistory['BV1sampleA1'].title, '示例视频A');
-    assert.strictEqual(writtenJson.allTrackedHistory['BV1sampleA1'].channel, '示例UP主A');
+    assert.strictEqual(postedDataset.allTrackedHistory['BV1sampleA1'].title, '示例视频A');
+    assert.strictEqual(postedDataset.allTrackedHistory['BV1sampleA1'].channel, '示例UP主A');
     assert.strictEqual(opfsJson.allTrackedHistory['BV1sampleB1'].title, '示例视频B');
     assert.strictEqual(opfsJson.allTrackedHistory['BV1sampleB1'].channel, '示例UP主B');
-    assert.strictEqual(writtenJson.browsers['Microsoft Edge'].windows['工作区A'], 1);
-    assert.strictEqual(writtenJson.browsers['Microsoft Edge'].windows['工作区B'], 1);
-    console.log('✅ Test 13 Passed: 2-hour local dataset saved with titles, channels, and isolated workspaces.');
+    assert.strictEqual(postedDataset.browsers['Microsoft Edge'].windows['工作区A'], 1);
+    assert.strictEqual(postedDataset.browsers['Microsoft Edge'].windows['工作区B'], 1);
+    console.log('✅ Test 13 Passed: 2-hour local dataset saved to sync-server & OPFS without chrome.downloads.');
   }
 
   console.log('\n[Test 14] Referring to saved OPFS local file when video removed after browser restart (new tabId)...');
